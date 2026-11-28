@@ -363,3 +363,18 @@ same sequencer API on 3.2 and 3.3.
   flip/autofocus trigger on the root, frames arrive with slots and no "inferred" mark, and the UI shows the per-task
   container under the instruction while it runs. Then shape phase 2 (slots: Before/After target, While idle,
   template in Before target) and phase 3 (command slots, cancel/ack).
+
+# Phase 2 of the sequencer instruction: done 2026-11-28 (untested in N.I.N.A.)
+
+- `RunNextObservation` gains three `SequentialContainer` slots as JSON properties and visible children (`ShowSlots`
+  after construction, deserialization and clone): Before target, After target, When idle. Before/After target are
+  copied (`Clone`) into the per-task container around the exposures (disabled items skipped), so Center/autofocus
+  resolve the task's target through the parent chain and progress shows on the copies; When idle runs in place
+  (`ResetProgress` first) when the claim wait returns null.
+- Programs in sequence mode (`LoadProgram`, N.I.N.A.'s `SequenceJsonConverter`): `nina.template` → its items are moved
+  into the per-task container after Before target; `nina.target` → the deserialised DSO container is the task's
+  container (target set from the task, Before/After target copied around its own items) and the registry gets a
+  counting mark (`SlotRegistry.MarkCounting`: each resolved frame gets the next index); `nina.sequence` →
+  `NotSupportedException` → the task is skipped with the reason.
+- Still immutable at the top level (no stray drops beside the slots); the slots themselves accept drops as ordinary
+  containers. Phase 3 (command slots, cancel/ack, `runner` already there) after the first night.

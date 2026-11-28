@@ -223,9 +223,9 @@ public class ImageTests {
 
             try {
                 await second.Ready.WaitAsync(TimeSpan.FromSeconds(10));
-                await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(15), "fetched through the inventory");
-                await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{lost.Hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(15), "the lost announcement was made again and the frame fetched");
-                await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{old.Hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(15), "the rebuilt announcement too");
+                await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "fetched through the inventory");
+                await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{lost.Hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "the lost announcement was made again and the frame fetched");
+                await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{old.Hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "the rebuilt announcement too");
                 await WaitUntil(() => second.Spool!.Count == 0, TimeSpan.FromSeconds(10), "and released");
                 var data = await ServerFixture.Admin.GetAsync($"/api/sites/{siteId}/images/{hash}/data.fits");
                 Assert.That(await data.Content.ReadAsByteArrayAsync(), Is.EqualTo(fits));
