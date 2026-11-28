@@ -36,7 +36,9 @@ public abstract class SiteAgent {
     private double connectedSince;
     private readonly Dictionary<string, (TaskHandle Handle, Task Run)> tasks = new();
     private readonly List<TaskHandle> queue = new();
+    private readonly SemaphoreSlim queueSignal = new(0, int.MaxValue);
     private TaskHandle? current;
+    private TaskRunner runner = TaskRunner.Agent;
     private readonly object gate = new();
     private readonly HashSet<string> uploading = new();
     private readonly Queue<(double T, long Bytes)> sent = new();
@@ -91,6 +93,26 @@ public abstract class SiteAgent {
 
     /// <summary>How many finished tasks the agent remembers, to answer a re-assignment with the stored result instead of running the task again.</summary>
     public int FinishedMemory { get; set; } = 500;
+
+    /// <summary>
+    /// Who starts tasks. <see cref="TaskRunner.Agent"/>: this agent, as its turn comes (<see cref="RunTaskAsync"/>).
+    /// <see cref="TaskRunner.External"/>: tasks are accepted and queued but only started by a host that claims them
+    /// (<see cref="ClaimNextTaskAsync"/>), such as a sequencer instruction the user loops. Switching back to the
+    /// agent starts whatever waits.
+    /// </summary>
+    public TaskRunner Runner {
+        get => runner;
+        set {
+            runner = value;
+
+            if (value == TaskRunner.Agent) {
+                Pump();
+            }
+        }
+    }
+
+    /// <summary>In <see cref="TaskRunner.External"/> mode: true while a host is waiting for or running a task (the <c>runner</c> telemetry reads <c>sequence</c> rather than <c>waiting</c>).</summary>
+    public bool ExternalRunnerActive { get; set; }
 
     /// <summary>
     /// The user's cap on upload bandwidth for all frame uploads together, bytes per second; null = none.
@@ -875,6 +897,7 @@ public abstract class SiteAgent {
             queue.Add(handle);
         }
 
+        queueSignal.Release();
         Pump();
     }
 
@@ -900,35 +923,114 @@ public abstract class SiteAgent {
         }
     }
 
-    /// <summary>Start the next queued task when none is running.</summary>
+    /// <summary>Start the next queued task when none is running (agent mode only; a host claims them otherwise).</summary>
     private void Pump() {
         TaskHandle? next;
 
         lock (gate) {
-            if (current != null || queue.Count == 0) {
+            if (runner != TaskRunner.Agent || current != null || queue.Count == 0) {
                 return;
             }
 
-            next = queue[0];
-            queue.RemoveAt(0);
-            current = next;
-            // the attempt: starts this agent has seen, or at least one when the service already holds frames of it
-            starts.TryGetValue(next.Task.Id, out var before);
-            next.Attempt = Math.Max(before, next.Task.Have.Count > 0 ? 1 : 0);
-
-            if (before == 0) {
-                startsOrder.Enqueue(next.Task.Id);
-
-                while (startsOrder.Count > Math.Max(1, FinishedMemory)) {
-                    starts.Remove(startsOrder.Dequeue());
-                }
-            }
-
-            starts[next.Task.Id] = before + 1;
+            next = TakeFront();
             var run = Task.Run(() => RunTaskWrapperAsync(next), CancellationToken.None);
             tasks[next.Task.Id] = (next, run);
         }
     }
+
+    /// <summary>Make the front of the queue the current task and count the start. Under <see cref="gate"/>; the queue is not empty and nothing is current.</summary>
+    private TaskHandle TakeFront() {
+        var next = queue[0];
+        queue.RemoveAt(0);
+        current = next;
+        // the attempt: starts this agent has seen, or at least one when the service already holds frames of it
+        starts.TryGetValue(next.Task.Id, out var before);
+        next.Attempt = Math.Max(before, next.Task.Have.Count > 0 ? 1 : 0);
+
+        if (before == 0) {
+            startsOrder.Enqueue(next.Task.Id);
+
+            while (startsOrder.Count > Math.Max(1, FinishedMemory)) {
+                starts.Remove(startsOrder.Dequeue());
+            }
+        }
+
+        starts[next.Task.Id] = before + 1;
+        return next;
+    }
+
+    // ---- external runner: a host (a sequencer instruction) claims tasks and runs them itself --------
+
+    /// <summary>
+    /// Wait up to <paramref name="wait"/> for a task to be at the front of the queue with nothing running, make it
+    /// current and return its handle; null when nothing came. The host then calls <see cref="BeginClaimedAsync"/>,
+    /// runs the task, and <see cref="EndClaimedAsync"/>. Only meaningful in <see cref="TaskRunner.External"/> mode.
+    /// </summary>
+    public async Task<TaskHandle?> ClaimNextTaskAsync(TimeSpan wait, CancellationToken ct = default) {
+        var deadline = DateTime.UtcNow + wait;
+
+        while (true) {
+            lock (gate) {
+                if (runner == TaskRunner.External && current == null && queue.Count > 0) {
+                    return TakeFront();
+                }
+            }
+
+            var remaining = deadline - DateTime.UtcNow;
+
+            if (remaining <= TimeSpan.Zero) {
+                return null;
+            }
+
+            await queueSignal.WaitAsync(remaining < TimeSpan.FromSeconds(1) ? remaining : TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Judge a claimed task at the moment it is about to start and report it <c>running</c>: false when it was
+    /// declined (<see cref="AcceptTask"/>) or its window had closed, in which case it is already reported
+    /// <c>skipped</c> and finished, and the host must not run it.
+    /// </summary>
+    public async Task<bool> BeginClaimedAsync(TaskHandle handle) {
+        var id = handle.Task.Id;
+        await Ready.WaitAsync(handle.Cancelled).ConfigureAwait(false);
+
+        if (!AcceptTask(handle.Task, out var reason)) {
+            Remember(id, ObservationStatus.Skipped, reason ?? "declined by the agent");
+            await PublishAsync(StateMsg.TaskUpdate(id, ObservationStatus.Skipped, null, reason ?? "declined by the agent", Now())).ConfigureAwait(false);
+            Finish(handle);
+            return false;
+        }
+
+        // a task whose window has closed is not started late: the link may have been down while it
+        // waited, and the service has moved on (the same words the other agents use)
+        if (handle.Task.Constraints?.Latest is double latest && Now() > latest) {
+            Remember(id, ObservationStatus.Skipped, "its window had closed");
+            await PublishAsync(StateMsg.TaskUpdate(id, ObservationStatus.Skipped, null, "its window had closed", Now())).ConfigureAwait(false);
+            Finish(handle);
+            return false;
+        }
+
+        await PublishAsync(StateMsg.TaskUpdate(id, ObservationStatus.Running, 0.0, "starting", Now())).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>Report how a claimed task ended and let the next one through.</summary>
+    public async Task EndClaimedAsync(TaskHandle handle, ObservationStatus status, string message) {
+        handle.Closed = true;
+        Remember(handle.Task.Id, status, message);
+        await PublishAsync(StateMsg.TaskUpdate(handle.Task.Id, status, status == ObservationStatus.Completed ? 1.0 : null, message, Now())).ConfigureAwait(false);
+        Finish(handle);
+    }
+
+    /// <summary>The outcome of a task run that ended with <paramref name="error"/> (null: it ran to completion).</summary>
+    public (ObservationStatus Status, string Message) OutcomeOf(TaskHandle handle, Exception? error) => error switch {
+        null => handle.IsCancelled ? (ObservationStatus.Cancelled, "cancelled") : (ObservationStatus.Completed, "done"),
+        OperationCanceledException when handle.IsCancelled => (ObservationStatus.Cancelled, IsStopping ? "agent stopped" : "cancelled"),
+        OperationCanceledException => (ObservationStatus.Cancelled, "cancelled by the host"),
+        NotSupportedException e => (ObservationStatus.Skipped, e.Message),
+        _ => (ObservationStatus.Failed, error.Message),
+    };
 
     /// <summary>The service's order for the tasks not yet started; tasks it leaves out keep their relative order after the named ones.</summary>
     private void Reorder(IReadOnlyList<string> order) {
@@ -1012,56 +1114,35 @@ public abstract class SiteAgent {
         }
 
         handle.Cancellation.Dispose();
+        queueSignal.Release();
         Pump();
     }
 
     private async Task RunTaskWrapperAsync(TaskHandle handle) {
-        var id = handle.Task.Id;
-        ObservationStatus status;
-        string message;
+        Exception? error = null;
 
         try {
-            await Ready.WaitAsync(handle.Cancelled).ConfigureAwait(false);
-
-            if (!AcceptTask(handle.Task, out var reason)) {
-                Remember(id, ObservationStatus.Skipped, reason ?? "declined by the agent");
-                await PublishAsync(StateMsg.TaskUpdate(id, ObservationStatus.Skipped, null, reason ?? "declined by the agent", Now())).ConfigureAwait(false);
-                Finish(handle);
+            if (!await BeginClaimedAsync(handle).ConfigureAwait(false)) {
                 return;
             }
-
-            // a task whose window has closed is not started late: the link may have been down while it
-            // waited, and the service has moved on (the same words the other agents use)
-            if (handle.Task.Constraints?.Latest is double latest && Now() > latest) {
-                Remember(id, ObservationStatus.Skipped, "its window had closed");
-                await PublishAsync(StateMsg.TaskUpdate(id, ObservationStatus.Skipped, null, "its window had closed", Now())).ConfigureAwait(false);
-                Finish(handle);
-                return;
-            }
-
-            await PublishAsync(StateMsg.TaskUpdate(id, ObservationStatus.Running, 0.0, "starting", Now())).ConfigureAwait(false);
 
             if (handle.Task.Program != null) {
                 await RunProgramAsync(handle).ConfigureAwait(false);
             } else {
                 await RunTaskAsync(handle).ConfigureAwait(false);
             }
-
-            (status, message) = handle.IsCancelled ? (ObservationStatus.Cancelled, "cancelled") : (ObservationStatus.Completed, "done");
-        } catch (OperationCanceledException) when (handle.IsCancelled) {
-            (status, message) = (ObservationStatus.Cancelled, IsStopping ? "agent stopped" : "cancelled");
-        } catch (NotSupportedException e) {
-            (status, message) = (ObservationStatus.Skipped, e.Message);
+        } catch (OperationCanceledException e) when (handle.IsCancelled) {
+            error = e;
         } catch (Exception e) {
-            Log(Level.Error, $"task {id} failed: {e.Message}", e);
-            (status, message) = (ObservationStatus.Failed, e.Message);
+            if (e is not (OperationCanceledException or NotSupportedException)) {
+                Log(Level.Error, $"task {handle.Task.Id} failed: {e.Message}", e);
+            }
+
+            error = e;
         }
 
-        handle.Closed = true;
-        Remember(id, status, message);
-        var final = StateMsg.TaskUpdate(id, status, status == ObservationStatus.Completed ? 1.0 : null, message, Now());
-        await PublishAsync(final).ConfigureAwait(false);
-        Finish(handle);
+        var (status, message) = OutcomeOf(handle, error);
+        await EndClaimedAsync(handle, status, message).ConfigureAwait(false);
     }
 
     /// <summary>Stop: the running task sees its <see cref="TaskHandle.Cancelled"/> fire and reports <c>cancelled</c> as it unwinds; queued tasks are dropped and reported at once.</summary>

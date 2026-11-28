@@ -2,6 +2,12 @@ using ObsServices.Core.Protocol;
 
 namespace ObsServices.Core.Agent;
 
+/// <summary>Who starts the service's tasks; see <see cref="SiteAgent.Runner"/>.</summary>
+public enum TaskRunner {
+    Agent,
+    External,
+}
+
 /// <summary>
 /// What <see cref="SiteAgent.RunTaskAsync"/> gets: the task plus progress reporting. The task is an
 /// entity, so progress and frames are property writes addressed to it.

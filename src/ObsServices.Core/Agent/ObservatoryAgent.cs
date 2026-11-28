@@ -210,6 +210,7 @@ public class ObservatoryAgent : SiteAgent {
             var e = b.SequencerEntity;
             m.Set(e, Channels.SequencerState, !s.Connected ? Channels.SequencerStateDisconnected : s.Running ? Channels.SequencerStateRunning : Channels.SequencerStateIdle);
             m.Set(e, Channels.SequencerTelemetryOnly, options.TelemetryOnly);
+            m.Set(e, Channels.SequencerRunner, Runner == TaskRunner.Agent ? Channels.SequencerRunnerAgent : ExternalRunnerActive ? Channels.SequencerRunnerSequence : Channels.SequencerRunnerWaiting);
 
             if (s.Connected) {
                 m.Set(e, Channels.SequencerSoftware, s.Software);
@@ -419,6 +420,22 @@ public class ObservatoryAgent : SiteAgent {
         } finally {
             instrument.Release();
         }
+    }
+
+    /// <summary>
+    /// What a host that runs a claimed task itself has to do: the target, whether a slew is due (false when the mount
+    /// already tracks within tolerance), and the exposures still to take with their slots, the service's `have`
+    /// removed. The host executes these with its own instructions and reports through the handle.
+    /// </summary>
+    public TaskPlan PlanTask(TaskHandle handle) {
+        var task = handle.Task;
+        var mount = devices.Mount;
+        var frames = task.Sequence.SelectMany(e => Enumerable.Repeat(e, Math.Max(0, e.Count))).ToList();
+        var have = task.Have.Where(i => i >= 0 && i < frames.Count).ToHashSet();
+        var exposures = frames.Select((f, i) => new PlannedExposure(i, f.Seconds, f.FilterFor(Binding.FilterWheelEntity))).Where(p => !have.Contains(p.Index)).ToList();
+        var reading = mount?.Read();
+        var needsSlew = exposures.Count > 0 && (reading == null || AlreadyOn(reading, task.Target.RaDeg, task.Target.DecDeg) == null);
+        return new TaskPlan(task.Id, task.Name, task.Target.Name, task.Target.RaDeg, task.Target.DecDeg, needsSlew, handle.Attempt, frames.Count, have.Count, exposures);
     }
 
     /// <summary>The mount's distance from the target, degrees, when it is tracking within <see cref="ObservatoryAgentOptions.SlewToleranceArcmin"/> of it; null when a slew is due.</summary>
@@ -782,4 +799,13 @@ public class ObservatoryAgent : SiteAgent {
         IMountDevice RequireMount() => mount is { } d && d.Read().Connected ? d : throw new InvalidOperationException("mount is not connected");
         IRoofDevice RequireRoof() => roof is { Connected: true } d ? d : throw new InvalidOperationException("no roof is connected");
     }
+}
+
+/// <summary>One exposure a host has to take for a task: its slot, length and filter label (null: whatever is in place).</summary>
+public sealed record PlannedExposure(int Index, double Seconds, string? Filter);
+
+/// <summary>A claimed task, laid out for a host that runs it with its own instructions. See <see cref="ObservatoryAgent.PlanTask"/>.</summary>
+public sealed record TaskPlan(string TaskId, string TaskName, string TargetName, double RaJ2000Deg, double DecJ2000Deg, bool NeedsSlew, int Attempt, int TotalFrames, int FramesHeld, IReadOnlyList<PlannedExposure> Exposures) {
+    /// <summary>Nothing to take: the service holds every frame already.</summary>
+    public bool NothingLeft => Exposures.Count == 0;
 }

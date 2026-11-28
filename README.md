@@ -21,7 +21,8 @@ src/ObsServices.Core          net10.0, no N.I.N.A. or WPF: the agent protocol (P
 src/ObsServicesPlugin         net10.0-windows: the N.I.N.A. plugin. Plugin.cs is the manifest and agent host (settings,
                               connect/disconnect, options page in Options.xaml); Nina/ implements the core's device
                               interfaces over N.I.N.A.'s mediators (mount, camera + image save pipeline, filter wheel,
-                              dome shutter as roof, focuser). Runs on Windows only.
+                              dome shutter as roof, focuser); Sequencer/ is the "Run next observation" Advanced
+                              Sequencer instruction and the slot registry behind it. Runs on Windows only.
 tests/ObsServices.Core.Tests  protocol/astro unit tests plus an integration test that starts the real
                               telescope_control server and drives a software site through the protocol.
 tests/ObsServicesPlugin.Tests N.I.N.A.-hosted tests; need the Windows desktop runtime.
@@ -49,6 +50,31 @@ tests/ObsServicesPlugin.Tests N.I.N.A.-hosted tests; need the Windows desktop ru
    progress on the task entity. Cancel aborts the exposure. Commands stop, park, unpark, open/close roof and
    safe map to the matching mediator calls; `set_time_scale` is acked as unsupported. Tasks that carry a
    program run through N.I.N.A.'s sequencer instead (next section).
+
+## Running tasks from the Advanced Sequencer
+
+By default the agent runs tasks itself. Tick **Tasks run by the sequence** and it only accepts and queues them; a
+**Run next observation** instruction (category *Telescope Control*) placed in a loop in the Advanced Sequencer claims
+the next task, builds a target container with N.I.N.A.'s own Slew, Switch Filter and Take Exposure steps, runs it as
+its child so the enclosing sequence's triggers (meridian flip, autofocus, dither, centering) apply, and reports
+progress and the outcome on the task entity. It returns after one task, or after waiting its *Wait* (60 s) for none,
+so the loop's own conditions (sun altitude, safety monitor, time) end the night and the user's start and end steps
+bracket it:
+
+```
+Start:  cool, unpark, open roof              (yours)
+Loop while sun altitude < -12° and safe
+  └─ Run next observation                    (ours)
+End:    park, warm, close roof               (yours)
+```
+
+The closed-window skip, `have` and the already-on-target test apply as in agent mode; a filter the wheel lacks is
+reported and the frame taken through the current one. Each exposure is marked with its slot just before N.I.N.A. takes
+it and the frame hook stamps `OBSTASK`/`OBSFRAME`/`OBSTRY` on the frame, so attribution and the spool work unchanged.
+The sequencer entity's `runner` property reads `agent`, `sequence` (the instruction is waiting or running) or
+`waiting` (hand-off mode, no instruction running) so the service can show tasks waiting for the sequence. Stopping
+the sequence mid-task reports it `cancelled by the host`; a stop from the service cancels the N.I.N.A. steps.
+Telemetry, the queue, frames and uploads stay with the agent whether or not a sequence runs.
 
 ## Programs and the sequencer entity (protocol v4)
 

@@ -37,7 +37,8 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
-                    <!-- 13 Frames -->
+                    <RowDefinition Height="Auto" />
+                    <!-- 14 Frames -->
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -96,88 +97,94 @@
                     <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="{Binding ModeDescription}" />
                 </DockPanel>
 
-                <TextBlock Grid.Row="11" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Programs" />
-                <TextBlock Grid.Row="11" Grid.Column="1" Margin="0,4" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center">
+                <TextBlock Grid.Row="11" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Tasks run by the sequence" />
+                <DockPanel Grid.Row="11" Grid.Column="1" Margin="0,4">
+                    <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding TasksRunBySequence}" ToolTip="Takes effect immediately." />
+                    <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="{Binding RunnerDescription}" />
+                </DockPanel>
+
+                <TextBlock Grid.Row="12" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Programs" />
+                <TextBlock Grid.Row="12" Grid.Column="1" Margin="0,4" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center">
                     <Run Text="Announced formats: " /><Run Text="{Binding ProgramFormats, Mode=OneWay}" />
                 </TextBlock>
 
-                <TextBlock Grid.Row="12" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Whole-sequence programs" />
-                <DockPanel Grid.Row="12" Grid.Column="1" Margin="0,4">
+                <TextBlock Grid.Row="13" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Whole-sequence programs" />
+                <DockPanel Grid.Row="13" Grid.Column="1" Margin="0,4">
                     <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding AllowWholeSequences}" />
                     <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Let a nina.sequence program replace the loaded sequence (start, targets and end) and run it. Target and template programs are always allowed; they are added to the target area." />
                 </DockPanel>
 
                 <!-- ============================ Frames ============================ -->
-                <TextBlock Grid.Row="13" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,16,0,6" Text="Frames" />
+                <TextBlock Grid.Row="14" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,16,0,6" Text="Frames" />
 
-                <TextBlock Grid.Row="14" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Share saved frames" />
-                <DockPanel Grid.Row="14" Grid.Column="1" Margin="0,4">
+                <TextBlock Grid.Row="15" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Share saved frames" />
+                <DockPanel Grid.Row="15" Grid.Column="1" Margin="0,4">
                     <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding ShareFrames}" />
                     <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Every frame N.I.N.A. saves is announced to the service (hash, header, statistics, a small preview) and uploaded when the service asks for it. Off: nothing about frames leaves this machine. Takes effect at the next connect." />
                 </DockPanel>
 
-                <TextBlock Grid.Row="15" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Calibration frames too" />
-                <DockPanel Grid.Row="15" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">
+                <TextBlock Grid.Row="16" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Calibration frames too" />
+                <DockPanel Grid.Row="16" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">
                     <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding ShareCalibrationFrames}" />
                     <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Also share bias, dark and flat frames. Lights are always shared when sharing is on." />
                 </DockPanel>
 
-                <TextBlock Grid.Row="16" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Snapshots too" />
-                <DockPanel Grid.Row="16" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">
+                <TextBlock Grid.Row="17" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Snapshots too" />
+                <DockPanel Grid.Row="17" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">
                     <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding ShareSnapshots}" />
                     <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Also share snapshots saved from the imaging tab (framing and focus test shots)." />
                 </DockPanel>
 
-                <TextBlock Grid.Row="17" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Spool folder" />
-                <TextBox Grid.Row="17" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" IsEnabled="{Binding ShareFrames}" Text="{Binding SpoolDirectory, UpdateSourceTrigger=LostFocus}" ToolTip="Where plain FITS copies wait for their upload. Empty: %LOCALAPPDATA%\NINA\ObsServices\spool. Your own image files are never touched." />
+                <TextBlock Grid.Row="18" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Spool folder" />
+                <TextBox Grid.Row="18" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" IsEnabled="{Binding ShareFrames}" Text="{Binding SpoolDirectory, UpdateSourceTrigger=LostFocus}" ToolTip="Where plain FITS copies wait for their upload. Empty: %LOCALAPPDATA%\NINA\ObsServices\spool. Your own image files are never touched." />
 
-                <TextBlock Grid.Row="18" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Spool cap (GB)" />
-                <TextBox Grid.Row="18" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="80" HorizontalAlignment="Left" IsEnabled="{Binding ShareFrames}" Text="{Binding SpoolCapGb, UpdateSourceTrigger=LostFocus}" ToolTip="Copies the service already received are dropped oldest first when the spool grows past this. Frames not yet received are never dropped. 0 = no cap." />
+                <TextBlock Grid.Row="19" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Spool cap (GB)" />
+                <TextBox Grid.Row="19" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="80" HorizontalAlignment="Left" IsEnabled="{Binding ShareFrames}" Text="{Binding SpoolCapGb, UpdateSourceTrigger=LostFocus}" ToolTip="Copies the service already received are dropped oldest first when the spool grows past this. Frames not yet received are never dropped. 0 = no cap." />
 
-                <TextBlock Grid.Row="19" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Delete received copies" />
-                <DockPanel Grid.Row="19" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">
+                <TextBlock Grid.Row="20" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Delete received copies" />
+                <DockPanel Grid.Row="20" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">
                     <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding DeleteOnRelease}" />
                     <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Delete the spool's copy once the service holds the frame. The file N.I.N.A. saved is never touched." />
                 </DockPanel>
 
-                <TextBlock Grid.Row="20" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Upload rate" />
-                <DockPanel Grid.Row="20" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">
+                <TextBlock Grid.Row="21" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Upload rate" />
+                <DockPanel Grid.Row="21" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">
                     <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding UploadRateAuto}" />
                     <TextBox DockPanel.Dock="Right" Width="80" VerticalAlignment="Center" Text="{Binding UploadRateMbps, UpdateSourceTrigger=LostFocus}" ToolTip="Ceiling in Mbit/s for all frame uploads together. 0 = none." />
                     <TextBlock Margin="10,0,10,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Learn the rate from the link: slower when sends to the service get slow or stall, faster while they stay quick. Off: the ceiling on the right alone." />
                 </DockPanel>
 
-                <TextBlock Grid.Row="21" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Spool status" />
-                <TextBlock Grid.Row="21" Grid.Column="1" Margin="0,4" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="{Binding SpoolStatus}" />
+                <TextBlock Grid.Row="22" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Spool status" />
+                <TextBlock Grid.Row="22" Grid.Column="1" Margin="0,4" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="{Binding SpoolStatus}" />
 
                 <!-- ============================ Update from branch ============================ -->
-                <TextBlock Grid.Row="22" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,16,0,6" Text="Update from branch" />
+                <TextBlock Grid.Row="23" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,16,0,6" Text="Update from branch" />
 
-                <TextBlock Grid.Row="23" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Running build" />
-                <StackPanel Grid.Row="23" Grid.Column="1" Margin="0,4">
+                <TextBlock Grid.Row="24" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Running build" />
+                <StackPanel Grid.Row="24" Grid.Column="1" Margin="0,4">
                     <TextBlock Opacity="0.8" TextWrapping="Wrap" Text="{Binding Updater.InstalledText, Mode=OneWay}" />
                     <TextBlock Margin="0,4,0,0" Opacity="0.8" TextWrapping="Wrap" Text="Update builds the plugin from a git branch while N.I.N.A. runs and stages it where N.I.N.A. installs plugins from at its next start. Needs git and the .NET SDK on this machine." />
                 </StackPanel>
 
-                <TextBlock Grid.Row="24" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Repository" />
-                <TextBox Grid.Row="24" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding UpdateRepositoryUrl, UpdateSourceTrigger=LostFocus}" ToolTip="The git URL to build from" />
+                <TextBlock Grid.Row="25" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Repository" />
+                <TextBox Grid.Row="25" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding UpdateRepositoryUrl, UpdateSourceTrigger=LostFocus}" ToolTip="The git URL to build from" />
 
-                <TextBlock Grid.Row="25" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Branch" />
-                <TextBox Grid.Row="25" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="160" HorizontalAlignment="Left" Text="{Binding UpdateBranch, UpdateSourceTrigger=LostFocus}" ToolTip="dev for N.I.N.A. 3.3, nina-3.2 for 3.2" />
+                <TextBlock Grid.Row="26" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Branch" />
+                <TextBox Grid.Row="26" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="160" HorizontalAlignment="Left" Text="{Binding UpdateBranch, UpdateSourceTrigger=LostFocus}" ToolTip="dev for N.I.N.A. 3.3, nina-3.2 for 3.2" />
 
-                <TextBlock Grid.Row="26" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Source folder (optional)" />
-                <StackPanel Grid.Row="26" Grid.Column="1" Margin="0,4">
+                <TextBlock Grid.Row="27" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Source folder (optional)" />
+                <StackPanel Grid.Row="27" Grid.Column="1" Margin="0,4">
                     <TextBox VerticalAlignment="Center" Text="{Binding UpdateSourceDirectory, UpdateSourceTrigger=LostFocus}" ToolTip="A checkout of your own to build from. Empty: the plugin keeps its own clone under %LOCALAPPDATA%\NINA\ObsServices\src." />
                     <TextBlock Margin="0,4,0,0" Opacity="0.8" TextWrapping="Wrap" Text="{Binding UpdateSourceDescription}" />
                 </StackPanel>
 
-                <TextBlock Grid.Row="27" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Check when connecting" />
-                <DockPanel Grid.Row="27" Grid.Column="1" Margin="0,4">
+                <TextBlock Grid.Row="28" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Check when connecting" />
+                <DockPanel Grid.Row="28" Grid.Column="1" Margin="0,4">
                     <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding CheckUpdatesOnConnect}" />
                     <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Fetch the branch on every connect and report how far behind this build is. Never builds on its own." />
                 </DockPanel>
 
-                <StackPanel Grid.Row="28" Grid.Column="1" Margin="0,8,0,4">
+                <StackPanel Grid.Row="29" Grid.Column="1" Margin="0,8,0,4">
                     <StackPanel Orientation="Horizontal">
                         <Button MinWidth="110" Margin="0,0,8,0" Command="{Binding Updater.CheckCommand}" Content="Check" ToolTip="Fetch the branch and compare with the running build" />
                         <Button MinWidth="110" Margin="0,0,8,0" Command="{Binding Updater.UpdateCommand}" Content="Update" ToolTip="Sync the branch, build, and stage the result for N.I.N.A.'s next start" />
