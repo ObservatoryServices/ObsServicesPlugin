@@ -306,3 +306,60 @@ guider its lock) across a request's short tasks. `ObservatoryAgentOptions.SlewTo
 `RunTaskAsync` reads the mount and, when it is tracking within tolerance of the task's J2000 target, logs "already
 on …, not slewing" and skips the slew (`Astro.SeparationDeg` added). The queue test now expects one slew for three
 Polaris tasks.
+
+# Proposal (agreed 2026-11-25): "Run next observation" sequencer instruction
+
+Move task execution into an Advanced Sequencer instruction the user loops; the agent keeps the socket, telemetry,
+the queue, the spool and uploads unchanged. The instruction runs one task and returns, so N.I.N.A. re-evaluates the
+loop's conditions (sun altitude, safety, time) between tasks and the user's own start/end steps bracket the night.
+
+Per task: take the oldest queued task from the agent or wait (bounded, 60 s default, then return with nothing done);
+apply the closed-window skip, `have` and the already-on-target test; execute as run-time N.I.N.A. instructions
+(Slew or Center, SwitchFilter, TakeExposure per slot) inside a child sequential container, so the enclosing
+sequence's triggers (meridian flip, autofocus, dither, center after drift) apply; report through the same TaskHandle;
+stamp the slot on each exposure as `NinaCamera.ExposeAsync` does (keep our own exposure step in v1 so attribution
+stays bound at exposure time, not file time).
+
+Slots (child containers the user fills, each with a default equal to today's behaviour): Before target, Before
+exposure, After target, While idle, On stop, On park, On safe, On roof open/close. A command mid-task cancels the task,
+runs the bound container, acks with the outcome; with no sequence running, commands fall back to direct mediator
+calls. Programs (`nina.template`) referenced by a task run in Before target: fixed slots for rig-local behaviour,
+programs for what the organisation pushes.
+
+Setting "Tasks run by": agent (today) | sequence. In sequence mode the agent accepts and queues but does not start;
+sequencer entity gains `runner` = agent | sequence | waiting so the service UI can say tasks are waiting for the
+sequence. Whoever runs the task handles commands; never both.
+
+Phases: (1) instruction + wait + execution via N.I.N.A. instructions + reporting + the setting, with an agent-level
+"hand me the next task" API testable on Linux (~3 days); (2) Before/After target, While idle, template in Before
+target (1–2 days); (3) command slots with cancel/ack semantics and `runner` (2 days). Run phase 1 on the rig for a
+night before shaping the slots.
+
+Risks: attribution timing under asynchronous saves; triggers lengthening a task vs. the service's timing checks
+(two-minute allowance around the task lifetime); instruction name/serialization stability for saved sequences;
+same sequencer API on 3.2 and 3.3.
+
+# Phase 1 of the sequencer instruction: done 2026-11-25 (untested in N.I.N.A.)
+
+- Core: `SiteAgent.Runner` (`TaskRunner.Agent` | `External`); in External mode `Pump` does not start tasks and a host
+  drives `ClaimNextTaskAsync(wait)` → `BeginClaimedAsync` (accept + window check, publishes running; false = skipped
+  and finished) → run → `EndClaimedAsync(status, message)`; `OutcomeOf(handle, error)` maps an exception to the
+  status (a host cancellation that is not the task's is "cancelled by the host"). `RunTaskWrapperAsync` uses the same
+  primitives, so both paths share the judging and reporting. `ExternalRunnerActive` → sequencer `runner` telemetry
+  (`agent` | `sequence` | `waiting`). `ObservatoryAgent.PlanTask(handle)` → `TaskPlan` (target, `NeedsSlew` from the
+  already-on test, `Exposures` with slots minus `have`, attempt).
+- Plugin: `Sequencer/RunNextObservation` (`SequentialContainer`, `IImmutableContainer`, `IValidatable`; MEF exports
+  ISequenceItem + ISequenceContainer; `WaitSeconds` JSON property; clears its items on deserialize). Execute: claim →
+  begin → build a `DeepSkyObjectContainer` from the factory (target set; `SlewScopeToRaDec` inheriting the target
+  when `NeedsSlew`; `SwitchFilter` on filter change when the profile has the filter, else a warning event;
+  `TakeExposure` per slot bracketed by `SlotMarker` items that mark the slot in `Plugin.Slots` and report
+  progress/frames) → `Items.Add` + `AttachNewParent(this)` so ancestor triggers fire → `dso.Run` under a token linked
+  to the task's cancel → remove → outcome. `SlotRegistry`: marks by time, `Resolve(exposureStart)` = latest mark at or
+  before start (+2 s slack). `NinaFrameSource` falls back to it for LIGHT frames without `OBSTASK` and stamps the
+  GenericHeaders then. `Plugin.Current`, `Plugin.Agent`, setting `TasksRunBySequence` (live), options row.
+- Tests: `ExternalRunnerTests` (live: queued not started, claim/plan/begin/end, closed window at begin, empty claim
+  wait, host cancellation outcome, hand-back to the agent), `SlotRegistryTests`.
+- First night on the rig: validate the instruction appears under "Telescope Control", runs a task with a meridian
+  flip/autofocus trigger on the root, frames arrive with slots and no "inferred" mark, and the UI shows the per-task
+  container under the instruction while it runs. Then shape phase 2 (slots: Before/After target, While idle,
+  template in Before target) and phase 3 (command slots, cancel/ack).

@@ -30,14 +30,17 @@ public sealed class NinaFrameSource : IDisposable {
     private readonly IImageSaveMediator imageSave;
     private readonly Func<NinaSiteAgent?> agent;
     private readonly Func<FrameSharing> sharing;
+    private readonly Func<double, (string TaskId, int Index, int Attempt)?>? slotFor;
     private readonly SemaphoreSlim worker = new(1, 1);
     private int queued;
     private bool warnedNoFlatArray;
 
-    public NinaFrameSource(IImageSaveMediator imageSave, Func<NinaSiteAgent?> agent, Func<FrameSharing> sharing) {
+    /// <param name="slotFor">For a frame without a stamped slot: the slot marked for the exposure that started at the given unix time, if a sequencer instruction was running one.</param>
+    public NinaFrameSource(IImageSaveMediator imageSave, Func<NinaSiteAgent?> agent, Func<FrameSharing> sharing, Func<double, (string TaskId, int Index, int Attempt)?>? slotFor = null) {
         this.imageSave = imageSave;
         this.agent = agent;
         this.sharing = sharing;
+        this.slotFor = slotFor;
         imageSave.BeforeImageSaved += OnBeforeImageSaved;
     }
 
@@ -98,6 +101,15 @@ public sealed class NinaFrameSource : IDisposable {
             fits.PopulateHeaderCards(meta);
             var start = meta.Image.ExposureStart;
             var (taskId, frameIndex, attempt) = SlotOf(meta);
+
+            if (taskId == null && kind == ImageKind.Light && slotFor?.Invoke(UnixSeconds(start)) is { } marked) {
+                // N.I.N.A.'s own Take Exposure took this frame for a task the sequencer instruction is running: stamp it
+                // now, so the spool copy and the user's file carry the slot like a frame the plugin exposed itself
+                (taskId, frameIndex, attempt) = (marked.TaskId, marked.Index, marked.Attempt);
+                meta.GenericHeaders.Add(new StringMetaDataHeader(NinaCamera.TaskKey, marked.TaskId, "observatory service task"));
+                meta.GenericHeaders.Add(new IntMetaDataHeader(NinaCamera.FrameKey, marked.Index, "exposure number within the task, 0-based"));
+                meta.GenericHeaders.Add(new IntMetaDataHeader(NinaCamera.AttemptKey, marked.Attempt, "starts of the task before this run"));
+            }
             var info = new FrameInfo {
                 Kind = kind,
                 TaskId = taskId,

@@ -105,6 +105,13 @@ public static class Channels {
 
     public const string SequencerRunningItem = "running_item";
 
+    /// <summary>Who starts the service's tasks: <c>agent</c> (the agent itself), <c>sequence</c> (a sequencer instruction is pulling them), <c>waiting</c> (hand-off mode but no instruction is running).</summary>
+    public const string SequencerRunner = "runner";
+
+    public const string SequencerRunnerAgent = "agent";
+    public const string SequencerRunnerSequence = "sequence";
+    public const string SequencerRunnerWaiting = "waiting";
+
     /// <summary>Mount entity id of the instrument the sequencer drives.</summary>
     public const string SequencerInstrument = "instrument";
 

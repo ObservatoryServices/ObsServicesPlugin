@@ -17,6 +17,7 @@ using ObsServices.Core.Imaging;
 using ObsServices.Core.Protocol;
 using ObsServices.Core.Update;
 using ObsServicesPlugin.Nina;
+using ObsServicesPlugin.Sequencer;
 
 namespace ObsServicesPlugin;
 
@@ -61,11 +62,12 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         this.devices = devices;
         sequencerHost = devices.Sequencer as NinaSequencerHost;
         Settings = new Settings(profiles, Guid.Parse(Identifier));
+        Current = this;
         Build = InstalledBuild.Of(typeof(Plugin).Assembly);
         Updater = new NinaUpdater(() => Settings, profiles, sequence, typeof(Plugin).Assembly, Name);
 
         if (imageSave != null) {
-            frameSource = new NinaFrameSource(imageSave, () => agent, () => new FrameSharing(Settings.ShareFrames, Settings.ShareCalibrationFrames, Settings.ShareSnapshots));
+            frameSource = new NinaFrameSource(imageSave, () => agent, () => new FrameSharing(Settings.ShareFrames, Settings.ShareCalibrationFrames, Settings.ShareSnapshots), start => Slots.Resolve(start));
             frameSource.Changed += () => Raise(nameof(SpoolStatus));
         }
 
@@ -75,6 +77,19 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     }
 
     public Settings Settings { get; private set; }
+
+    /// <summary>The one plugin instance in this N.I.N.A., for sequencer instructions (MEF gives them no way to find it).</summary>
+    public static Plugin? Current { get; private set; }
+
+    /// <summary>The running agent, or null while disconnected.</summary>
+    public NinaSiteAgent? Agent {
+        get {
+            lock (gate) return agent;
+        }
+    }
+
+    /// <summary>Which task slot the exposure N.I.N.A.'s own instruction is taking belongs to; the frame hook asks it for frames without a stamped slot.</summary>
+    public SlotRegistry Slots { get; } = new();
 
     /// <summary>The commit this build came from, when the build stamped it.</summary>
     public InstalledBuild Build { get; }
@@ -164,6 +179,27 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         get => Settings.Sequencer;
         set { Settings.Sequencer = value; Raise(); }
     }
+
+    /// <summary>Takes effect immediately, also on a running agent: switching back to the agent starts whatever waits.</summary>
+    public bool TasksRunBySequence {
+        get => Settings.TasksRunBySequence;
+        set {
+            Settings.TasksRunBySequence = value;
+
+            lock (gate) {
+                if (agent != null) {
+                    agent.Runner = value ? TaskRunner.External : TaskRunner.Agent;
+                }
+            }
+
+            Raise();
+            Raise(nameof(RunnerDescription));
+        }
+    }
+
+    public string RunnerDescription => TasksRunBySequence
+        ? "Tasks wait in the queue until a \"Run next observation\" instruction in the Advanced Sequencer claims them; loop it, and your own start and end steps bracket the night."
+        : "The agent runs tasks itself: roof, unpark, slew, filter, exposures through N.I.N.A.'s mediators.";
 
     /// <summary>Takes effect immediately.</summary>
     public bool AllowWholeSequences {
@@ -393,6 +429,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
                 StateInterval = TimeSpan.FromSeconds(Settings.StateIntervalSeconds),
                 UploadRateCapBps = RateCapBps(Settings.UploadRateMbps),
                 UploadRateAuto = Settings.UploadRateAuto,
+                Runner = Settings.TasksRunBySequence ? TaskRunner.External : TaskRunner.Agent,
             };
 
             if (Settings.LearnedUploadRateBps > 0) {
@@ -517,7 +554,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         Settings = new Settings(profiles, Guid.Parse(Identifier));
         Raise(nameof(Settings));
 
-        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(StateIntervalSeconds), nameof(RoofOpenJointValue), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect) }) {
+        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(StateIntervalSeconds), nameof(RoofOpenJointValue), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect) }) {
             Raise(name);
         }
 

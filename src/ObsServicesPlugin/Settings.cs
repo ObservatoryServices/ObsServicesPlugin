@@ -62,6 +62,16 @@ public sealed class Settings {
         set => options.SetValueBoolean(nameof(AllowWholeSequences), value);
     }
 
+    /// <summary>
+    /// Tasks are started by a "Run next observation" instruction in the Advanced Sequencer instead of by the agent.
+    /// The agent still accepts and queues them (and publishes telemetry, frames and uploads as always); the
+    /// instruction, placed in a loop, claims and runs them with N.I.N.A.'s own slew, filter and exposure steps.
+    /// </summary>
+    public bool TasksRunBySequence {
+        get => options.GetValueBoolean(nameof(TasksRunBySequence), false);
+        set => options.SetValueBoolean(nameof(TasksRunBySequence), value);
+    }
+
     /// <summary>Connect to the service as soon as N.I.N.A. has loaded the plugin.</summary>
     public bool AutoConnect {
         get => options.GetValueBoolean(nameof(AutoConnect), false);
