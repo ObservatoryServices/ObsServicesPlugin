@@ -76,8 +76,15 @@ Loop while sun altitude < -12° and safe
 End:    park, warm, close roof               (yours)
 ```
 
-The closed-window skip, `have` and the already-on-target test apply as in agent mode; a filter the wheel lacks is
-reported and the frame taken through the current one. Each exposure is marked with its slot just before N.I.N.A. takes
+The instruction has three slots for your own steps, shown as its children: **Before target** runs after the slew
+and before the exposures (Center and rotate, autofocus, start guiding), **After target** after the last exposure,
+**When idle** when the wait ended with no task (park and warm after a long idle, or nothing). Before and After
+target run as copies inside the task's own container, so they see its target and show their progress there while
+your originals stay as written. A task that carries a `nina.template` program runs the template's steps after Before
+target; a `nina.target` program is run as the task's own container, its frames numbered as they come; a
+`nina.sequence` program is skipped (a whole sequence cannot run inside a running one). The closed-window skip, `have`
+and the already-on-target test apply as in agent mode; a filter the wheel lacks is reported and the frame taken
+through the current one. Each exposure is marked with its slot just before N.I.N.A. takes
 it and the frame hook stamps `OBSTASK`/`OBSFRAME`/`OBSTRY` on the frame, so attribution and the spool work unchanged.
 The sequencer entity's `runner` property reads `agent`, `sequence` (the instruction is waiting or running) or
 `waiting` (hand-off mode, no instruction running) so the service can show tasks waiting for the sequence. Stopping

@@ -33,5 +33,19 @@ namespace ObsServicesPlugin.Tests {
             slots.Mark("new", 0, 0, atUnixSeconds: 1000 + 11 * 60);
             Assert.That(slots.Resolve(1000 + 11 * 60 + 1), Is.EqualTo(("new", 0, 0)));
         }
+    
+        [Test]
+        public void ACountingMarkNumbersAProgramsFramesAsTheyCome() {
+            var slots = new SlotRegistry();
+            slots.MarkCounting("prog", firstIndex: 2, attempt: 0, atUnixSeconds: 1000);
+            Assert.That(slots.Resolve(1010), Is.EqualTo(("prog", 2, 0)));
+            Assert.That(slots.Resolve(1040), Is.EqualTo(("prog", 3, 0)));
+            Assert.That(slots.Resolve(1070), Is.EqualTo(("prog", 4, 0)));
+
+            // a per-slot mark after it takes over as usual
+            slots.Mark("t", 0, 0, atUnixSeconds: 1100);
+            Assert.That(slots.Resolve(1101), Is.EqualTo(("t", 0, 0)));
+            Assert.That(slots.Resolve(1102), Is.EqualTo(("t", 0, 0)), "a plain mark does not count");
+        }
     }
 }

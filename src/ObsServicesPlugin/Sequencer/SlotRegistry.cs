@@ -8,7 +8,16 @@ namespace ObsServicesPlugin.Sequencer;
 /// </summary>
 public sealed class SlotRegistry {
     private readonly object gate = new();
-    private readonly List<(double At, string TaskId, int Index, int Attempt)> marks = new();
+    private readonly List<Entry> marks = new();
+
+    private sealed class Entry {
+        public double At;
+        public string TaskId = string.Empty;
+        public int Index;
+        public int Attempt;
+        /// <summary>A task-level mark (a program's own exposures): each frame it claims gets the next index.</summary>
+        public bool Counting;
+    }
 
     /// <summary>Marks older than this are forgotten; no exposure runs that long.</summary>
     public TimeSpan Memory { get; init; } = TimeSpan.FromHours(2);
@@ -16,12 +25,20 @@ public sealed class SlotRegistry {
     /// <summary>How far after a mark an exposure may start and still be the marked one: the time N.I.N.A. takes between our mark and the shutter.</summary>
     public TimeSpan Slack { get; init; } = TimeSpan.FromSeconds(2);
 
-    public void Mark(string taskId, int index, int attempt, double? atUnixSeconds = null) {
+    public void Mark(string taskId, int index, int attempt, double? atUnixSeconds = null) => Add(taskId, index, attempt, false, atUnixSeconds);
+
+    /// <summary>
+    /// A task whose exposures N.I.N.A. takes without our per-slot marks (a program's own instructions): every frame
+    /// starting after this mark is the task's, numbered in the order the frames are resolved, from <paramref name="firstIndex"/>.
+    /// </summary>
+    public void MarkCounting(string taskId, int firstIndex, int attempt, double? atUnixSeconds = null) => Add(taskId, firstIndex, attempt, true, atUnixSeconds);
+
+    private void Add(string taskId, int index, int attempt, bool counting, double? atUnixSeconds) {
         var at = atUnixSeconds ?? ObsServices.Core.Protocol.Timestamp.Now();
 
         lock (gate) {
             marks.RemoveAll(m => at - m.At > Memory.TotalSeconds);
-            marks.Add((at, taskId, index, attempt));
+            marks.Add(new Entry { At = at, TaskId = taskId, Index = index, Attempt = attempt, Counting = counting });
         }
     }
 
@@ -32,7 +49,17 @@ public sealed class SlotRegistry {
                 var m = marks[i];
 
                 if (m.At <= exposureStartUnixSeconds + Slack.TotalSeconds) {
-                    return exposureStartUnixSeconds - m.At <= Memory.TotalSeconds ? (m.TaskId, m.Index, m.Attempt) : null;
+                    if (exposureStartUnixSeconds - m.At > Memory.TotalSeconds) {
+                        return null;
+                    }
+
+                    var slot = (m.TaskId, m.Index, m.Attempt);
+
+                    if (m.Counting) {
+                        m.Index++;
+                    }
+
+                    return slot;
                 }
             }
 
