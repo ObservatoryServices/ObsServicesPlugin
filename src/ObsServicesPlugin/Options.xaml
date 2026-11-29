@@ -33,7 +33,10 @@
                         <TextBlock Margin="3,0,0,0" VerticalAlignment="Center" Text="s, then let the loop decide" />
                         <TextBlock Margin="15,0,0,0" VerticalAlignment="Center" Opacity="0.8" Text="{Binding LastOutcome}" />
                     </StackPanel>
-                    <TextBlock Margin="0,4,0,0" VerticalAlignment="Center" FontWeight="Bold" Text="{Binding ObservationStatus}" />
+                    <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                        <TextBlock VerticalAlignment="Center" FontWeight="Bold" Text="{Binding ObservationStatus}" />
+                        <TextBlock Margin="10,0,0,0" VerticalAlignment="Center" Opacity="0.8" Text="{Binding HeldTarget, StringFormat=holding {0}}" />
+                    </StackPanel>
                     <ItemsControl Margin="0,6,0,0" Focusable="False" ItemsSource="{Binding Items}">
                         <ItemsControl.Resources>
                             <DataTemplate DataType="{x:Type seqItem:SequenceItem}">

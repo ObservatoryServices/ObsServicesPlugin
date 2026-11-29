@@ -479,3 +479,13 @@ container's cancel relay, a `Remove` racing N.I.N.A.'s own teardown). Replaced:
 - Service side to add: `rotation_deg` on the target; `binning`, `gain`, `offset`, `readout_mode` on an exposure;
   `guide`, `dither_every`, `parameters` on the task. The plugin parses them today and treats absence as "site policy".
 
+Follow-up (2026-11-28, later): on the rig every task began with a slew-and-solve, because the seeded Center in
+"Before target" ran per task however the mount stood. The general shape the user asked for: the plugin never moves the
+mount; it names the moments and the user fills them. Slots are now **Acquire target** (runs when the task's target is
+more than `SameTargetArcmin` 1′ from the held one, or the mount no longer tracks within 1′ of it; seeded Slew to
+target + Center + Start Guiding), **Before exposures** / **After exposures** (every task), **Release target** (runs
+before acquiring a different target and after an empty wait; seeded Stop Guiding), **When idle**. Observation is
+filter + exposure only. The held target is cleared by `ResetProgress` (sequence restart) and shown in the header.
+Legacy files map "Before target" → Acquire and "After target" → Release. Park/roof/safe/stop from the service remain
+the phase-3 slots in the same style.
+
