@@ -63,34 +63,42 @@ tests/ObsServicesPlugin.Tests N.I.N.A.-hosted tests; need the Windows desktop ru
 
 By default the agent runs tasks itself. Tick **Tasks run by the sequence** and it only accepts and queues them; a
 **Run next observation** instruction (category *Telescope Control*) placed in a loop in the Advanced Sequencer claims
-the next task and runs it with N.I.N.A.'s own instructions, reporting progress and the outcome on the task entity. It
-returns after one task, or after waiting its *Wait* (60 s) for none, so the loop's own conditions end the night and
-the user's start and end steps bracket it. The division of labour: the **service says what** (target, exposures,
-window, and the knobs below), the **sequence says how** (centering, guiding, flips, dithering, focus) and
-**N.I.N.A. does the mechanics**. A well-built sequence is reused for every request.
+the next task and runs it, reporting progress and the outcome on the task entity. It returns after one task, or after
+waiting its *Wait* (60 s) for none, so the loop's own conditions end the night and the user's start and end steps
+bracket it. The division of labour: the **service says what** (target, exposures, window, and the knobs below), the
+**sequence says how** (acquiring a target, guiding, flips, dithering, focus) and **N.I.N.A. does the mechanics**. The
+plugin itself only changes filters and takes exposures; everything that moves or settles the rig is a slot of yours,
+named for the moment the plugin wants it:
 
 ```
-Start:  cool, unpark, open roof                                   (yours)
+Start:  cool, unpark, open roof                                        (yours)
 Loop while connected to the service   [meridian flip, dither, autofocus triggers]
-  └─ Run next observation                                         (ours)
-       ├─ Before target:  Center, Start guiding                   (seeded, yours to edit)
-       ├─ Observation:    Slew, Switch filter, Take exposure      (ours, set per task)
-       ├─ After target:   Stop guiding                            (seeded, yours to edit)
-       └─ When idle                                               (yours)
-End:    park, warm, close roof                                    (yours)
+  └─ Run next observation                                              (ours)
+       ├─ Acquire target:   Slew, Center, Start guiding     when the mount is not on the task's target
+       ├─ Before exposures: (empty)                         every task
+       ├─ Observation:      Switch filter, Take exposure    the plugin's own, set per task
+       ├─ After exposures:  (empty)                         every task
+       ├─ Release target:   Stop guiding                    when the next task is elsewhere, or none came
+       └─ When idle:        (empty)                         after an empty wait
+End:    park, warm, close roof                                         (yours)
 ```
+
+**Acquire target** runs only when needed: the task's target differs from the one held (more than 1′ away) or the mount
+no longer tracks within 1′ of it. Three tasks in a row on one target acquire once and keep guiding; a task on another
+target runs *Release target* first, then *Acquire target*. An empty wait releases the held target too, so the rig is
+not left guiding on nothing. Empty *Acquire target* and nothing ever moves the mount. A re-center on every task
+belongs in *Before exposures*. A freshly dropped instruction seeds Acquire with Slew to target (inheriting the
+instruction's target), Center and Start Guiding, and Release with Stop Guiding; edit or delete freely, an emptied slot
+stays empty.
 
 The instruction has a **fixed shape**: nothing is added to or removed from the sequence while it runs. It is itself the
-target container, so when a task is claimed its name, coordinates and rotation become the target that Center, Slew,
-Take Exposure, the file pattern and everything in the slots read, exactly as they read a hand-made target. The
-**Observation** slot holds the instruction's own Slew, Switch Filter and Take Exposure; per task it sets their
-coordinates, filter, exposure time, binning, gain and offset and runs them in a loop, one Take Exposure per frame.
-Around every step it runs the triggers of every enclosing container the way N.I.N.A.'s own sequential strategy
-does, so a meridian flip, dither or autofocus trigger on the loop fires between frames. **Before target** and
-**After target** run where they are; a freshly dropped instruction seeds them with Center, Start Guiding and Stop
-Guiding, which you edit or delete (an emptied slot stays empty). **When idle** runs when the wait ended with no task.
-A task that carries a `nina.template` or `nina.target` program runs that program's steps after Before target instead
-of the slew and exposures, its frames numbered as they come; a `nina.sequence` program is skipped.
+target container, so when a task is claimed its name, coordinates and rotation become the target that Slew, Center,
+Take Exposure, the file pattern and everything in the slots read, exactly as they read a hand-made target. Per task it
+sets the Observation steps' filter, exposure time, binning, gain and offset and runs them in a loop, one Take Exposure
+per frame. Around every step it runs the triggers of every enclosing container the way N.I.N.A.'s own sequential
+strategy does, so a meridian flip, dither or autofocus trigger on the loop fires between frames. A task that carries a
+`nina.template` or `nina.target` program runs that program's steps in place of the exposures, its frames numbered as
+they come; a `nina.sequence` program is skipped.
 
 **Install template** on the options page writes a *Telescope Control observe* template into N.I.N.A.'s template
 folder: the loop above with Meridian Flip, Dither After Exposures, Autofocus After Filter Change and Autofocus After
@@ -105,13 +113,12 @@ on with the **If task parameter** container: the request's free `parameters`, pl
 parameter is present (and equal to the value, when one is given), or the opposite with *not* ticked; outside a task
 it never runs. All of these are optional in the request and absent by default.
 
-The closed-window skip, `have` and the already-on-target test apply as in agent mode; a filter the wheel lacks is
-reported and the frame taken through the current one. Each exposure is marked with its slot just before N.I.N.A.
-takes it and the frame hook stamps `OBSTASK`/`OBSFRAME`/`OBSTRY` on the frame, so attribution and the spool work
-unchanged. The sequencer entity's `runner` property reads `agent`, `sequence` (the instruction is waiting or running)
-or `waiting` (hand-off mode, no instruction running). Stopping the sequence mid-task reports it `cancelled by the
-host`; a stop from the service cancels the N.I.N.A. steps. Telemetry, the queue, frames and uploads stay with the
-agent whether or not a sequence runs.
+The closed-window skip and `have` apply as in agent mode; a filter the wheel lacks is reported and the frame taken
+through the current one. Each exposure is marked with its slot just before N.I.N.A. takes it and the frame hook
+stamps `OBSTASK`/`OBSFRAME`/`OBSTRY` on the frame, so attribution and the spool work unchanged. The sequencer entity's
+`runner` property reads `agent`, `sequence` (the instruction is waiting or running) or `waiting` (hand-off mode, no
+instruction running). Stopping the sequence mid-task reports it `cancelled by the host`; a stop from the service
+cancels the N.I.N.A. steps. Telemetry, the queue, frames and uploads stay with the agent whether or not a sequence runs.
 
 ## Programs and the sequencer entity (protocol v4)
 

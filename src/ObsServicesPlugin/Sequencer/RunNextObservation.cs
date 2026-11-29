@@ -23,6 +23,7 @@ using NINA.Sequencer.SequenceItem.Telescope;
 using NINA.Sequencer.Serialization;
 using NINA.Sequencer.Trigger.Guider;
 using NINA.Sequencer.Validations;
+using ObsServices.Core;
 using ObsServices.Core.Agent;
 using ObsServices.Core.Protocol;
 using ObsServicesPlugin.Nina;
@@ -32,34 +33,42 @@ namespace ObsServicesPlugin.Sequencer;
 /// <summary>
 /// The Advanced Sequencer instruction that runs the observatory service's tasks with N.I.N.A.'s own instructions.
 /// Place it in a loop: each run claims the next task the agent has queued (or waits <see cref="WaitSeconds"/> for one
-/// and returns with nothing done), points its target at the task, and runs the task through a fixed set of children
-/// it owns: the user's <see cref="BeforeTarget"/> steps, one Slew, then for every frame a Switch Filter and a Take
-/// Exposure whose settings it sets from the task, then <see cref="AfterTarget"/>. Nothing is added to or removed
-/// from the sequence while it runs; the instruction is the target container (<see cref="IDeepSkyObjectContainer"/>),
-/// so Center, Slew, Take Exposure and the file pattern read the task's name, coordinates and rotation the way they
-/// read any target's, and the enclosing containers' triggers (meridian flip, dither, autofocus) are run around every
-/// step exactly as N.I.N.A.'s own sequential strategy runs them. Returning after one task lets the loop's conditions
-/// end the night with the user's own shutdown steps.
+/// and returns with nothing done), points its target at the task and runs the task through a fixed set of children.
+/// The plugin itself only changes filters and takes exposures (<see cref="Observation"/>); everything that moves or
+/// settles the rig is the user's, in slots named for the moment the plugin wants it:
+/// <see cref="AcquireTarget"/> when the mount is not on the task's target (seeded: Slew, Center, Start Guiding),
+/// <see cref="BeforeExposures"/> and <see cref="AfterExposures"/> on every task, <see cref="ReleaseTarget"/> when the
+/// next task is a different target or none came (seeded: Stop Guiding), <see cref="WhenIdle"/> after an empty wait.
+/// Nothing is added to or removed from the sequence while it runs; the instruction is the target container
+/// (<see cref="IDeepSkyObjectContainer"/>), so Center, Slew, Take Exposure and the file pattern read the task's name,
+/// coordinates and rotation the way they read any target's, and the enclosing containers' triggers (meridian flip,
+/// dither, autofocus) are run around every step exactly as N.I.N.A.'s own sequential strategy runs them. Returning
+/// after one task lets the loop's conditions end the night with the user's own shutdown steps.
 /// <para>
-/// A freshly dropped instruction seeds its slots with the usual steps (Center and Start Guiding before, Stop Guiding
-/// after); edit them freely. <see cref="WhenIdle"/> runs when the wait ended with no task. A task that carries a
-/// <c>nina.template</c> or <c>nina.target</c> program runs that program's steps after Before target instead of the
-/// slew and exposures. The task's free parameters are available to <see cref="IfTaskParameter"/> containers while
-/// it runs. Needs the plugin's "Tasks run by" set to the sequence.
+/// A task that carries a <c>nina.template</c> or <c>nina.target</c> program runs that program's steps in place of the
+/// exposures. The task's parameters are available to <see cref="IfTaskParameter"/> containers while it runs. Needs
+/// the plugin's "Tasks run by" set to the sequence.
 /// </para>
 /// </summary>
 [ExportMetadata("Name", "Run next observation")]
-[ExportMetadata("Description", "Takes the next task the observatory service queued for this site and runs it with N.I.N.A.'s own instructions (slew, filter, exposures), as the target container for your own steps in Before target and After target. Returns after one task, or after waiting a while for none, so the loop around it decides when the night ends.")]
+[ExportMetadata("Description", "Takes the next task the observatory service queued for this site and runs it as the target container for your own steps: Acquire target when the mount is not on it, Before and After exposures every task, Release target when leaving it. The plugin only changes filters and takes the exposures. Returns after one task, or after waiting a while for none, so the loop around it decides when the night ends.")]
 [ExportMetadata("Icon", "ObservatorySVG")]
 [ExportMetadata("Category", "Telescope Control")]
 [Export(typeof(ISequenceItem))]
 [Export(typeof(ISequenceContainer))]
 [JsonObject(MemberSerialization.OptIn)]
 public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, IImmutableContainer, IValidatable {
-    public const string BeforeTargetName = "Before target";
+    public const string AcquireTargetName = "Acquire target";
+    public const string BeforeExposuresName = "Before exposures";
     public const string ObservationName = "Observation";
-    public const string AfterTargetName = "After target";
+    public const string AfterExposuresName = "After exposures";
+    public const string ReleaseTargetName = "Release target";
     public const string WhenIdleName = "When idle";
+    private const string LegacyBeforeName = "Before target";
+    private const string LegacyAfterName = "After target";
+
+    /// <summary>A target this close to the last one acquired is the same target.</summary>
+    public const double SameTargetArcmin = 1.0;
 
     private static readonly object activeGate = new();
     private static TaskContext? active;
@@ -68,11 +77,13 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
     private readonly ISequenceMediator sequencer;
     private readonly INighttimeCalculator nighttime;
     private int waitSeconds = 60;
-    private SequentialContainer beforeTarget;
+    private SequentialContainer acquireTarget;
+    private SequentialContainer beforeExposures;
     private SequentialContainer observation;
-    private SequentialContainer afterTarget;
+    private SequentialContainer afterExposures;
+    private SequentialContainer releaseTarget;
     private SequentialContainer whenIdle;
-    private SlewScopeToRaDec? slew;
+    private (string Name, double RaDeg, double DecDeg)? held;
     private SwitchFilter? filterSwitch;
     private TakeExposure? exposure;
     private InputTarget target;
@@ -84,9 +95,11 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         this.sequencer = sequencer;
         this.nighttime = nighttime;
         target = NewTarget();
-        beforeTarget = Slot(BeforeTargetName);
+        acquireTarget = Slot(AcquireTargetName);
+        beforeExposures = Slot(BeforeExposuresName);
         observation = Slot(ObservationName, expanded: true);
-        afterTarget = Slot(AfterTargetName);
+        afterExposures = Slot(AfterExposuresName);
+        releaseTarget = Slot(ReleaseTargetName);
         whenIdle = Slot(WhenIdleName);
         ShowSlots();
         _ = Task.Run(RefreshNighttime);
@@ -169,14 +182,23 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
     // The slots are saved once, as the container's own Items (the base class serialises those); on load they are
     // recognised again by name (by position for sequences saved before the Observation slot existed).
 
-    /// <summary>The user's steps after the slew and before the exposures: centering, autofocus, start guiding. They run where they are, under this target.</summary>
-    public SequentialContainer BeforeTarget => beforeTarget;
+    /// <summary>What to do when the plugin wants the rig on a target it is not on: slew, center, start guiding. Skipped while the mount already tracks the task's target from the task before.</summary>
+    public SequentialContainer AcquireTarget => acquireTarget;
 
-    /// <summary>The instruction's own Slew, Switch Filter and Take Exposure, set from each task; shown so their progress is visible, not meant to be edited.</summary>
+    /// <summary>The user's steps before every task's exposures, on target.</summary>
+    public SequentialContainer BeforeExposures => beforeExposures;
+
+    /// <summary>The instruction's own Switch Filter and Take Exposure, set from each task; shown so their progress is visible, not meant to be edited.</summary>
     public SequentialContainer Observation => observation;
 
-    /// <summary>The user's steps after the last exposure.</summary>
-    public SequentialContainer AfterTarget => afterTarget;
+    /// <summary>The user's steps after every task's last exposure.</summary>
+    public SequentialContainer AfterExposures => afterExposures;
+
+    /// <summary>What to do when the plugin leaves a target: the next task is elsewhere, or none came within the wait. Stop guiding, typically.</summary>
+    public SequentialContainer ReleaseTarget => releaseTarget;
+
+    /// <summary>The target the rig was last acquired for, until released; what "already on it" is judged against together with the mount's own position.</summary>
+    public string HeldTarget => held?.Name ?? string.Empty;
 
     /// <summary>The user's steps when the wait ended with no task: park and warm after a long idle, or nothing.</summary>
     public SequentialContainer WhenIdle => whenIdle;
@@ -205,12 +227,14 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         var saved = Items.OfType<SequentialContainer>().ToList();
         Items.Clear();
         SequentialContainer? ByName(string name) => saved.FirstOrDefault(s => s.Name == name);
+        // sequences saved by earlier builds: "Before target" was what ran on arrival, "After target" what ran when done
         var legacy = saved.Where(s => s.Name != ObservationName).ToList();
-        beforeTarget = ByName(BeforeTargetName) ?? (legacy.Count > 0 ? legacy[0] : Slot(BeforeTargetName));
-        afterTarget = ByName(AfterTargetName) ?? (legacy.Count > 1 ? legacy[1] : Slot(AfterTargetName));
-        whenIdle = ByName(WhenIdleName) ?? (legacy.Count > 2 ? legacy[2] : Slot(WhenIdleName));
+        acquireTarget = ByName(AcquireTargetName) ?? ByName(LegacyBeforeName) ?? (legacy.Count > 0 && legacy.Count <= 3 ? legacy[0] : Slot(AcquireTargetName));
+        beforeExposures = ByName(BeforeExposuresName) ?? Slot(BeforeExposuresName);
+        afterExposures = ByName(AfterExposuresName) ?? Slot(AfterExposuresName);
+        releaseTarget = ByName(ReleaseTargetName) ?? ByName(LegacyAfterName) ?? (legacy.Count > 1 && legacy.Count <= 3 ? legacy[1] : Slot(ReleaseTargetName));
+        whenIdle = ByName(WhenIdleName) ?? (legacy.Count > 2 && legacy.Count <= 3 ? legacy[2] : Slot(WhenIdleName));
         observation = Slot(ObservationName, expanded: true); // its items are ours and are rebuilt, never trusted from a file
-        slew = null;
         filterSwitch = null;
         exposure = null;
         Seeded = true; // a loaded instruction is as its user left it
@@ -219,7 +243,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
 
     /// <summary>The slots are the instruction's visible children, in a fixed order with fixed names.</summary>
     private void ShowSlots() {
-        foreach (var (slot, name) in new[] { (beforeTarget, BeforeTargetName), (observation, ObservationName), (afterTarget, AfterTargetName), (whenIdle, WhenIdleName) }) {
+        foreach (var (slot, name) in new[] { (acquireTarget, AcquireTargetName), (beforeExposures, BeforeExposuresName), (observation, ObservationName), (afterExposures, AfterExposuresName), (releaseTarget, ReleaseTargetName), (whenIdle, WhenIdleName) }) {
             slot.Name = name;
             slot.Icon ??= SlotIcon();
 
@@ -231,7 +255,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         EnsureObservationItems();
     }
 
-    /// <summary>The Observation slot's own three steps, from N.I.N.A.'s factory once it exists (not during plugin composition).</summary>
+    /// <summary>The Observation slot's own two steps, from N.I.N.A.'s factory once it exists (not during plugin composition).</summary>
     private bool EnsureObservationItems() {
         if (exposure != null) {
             return true;
@@ -246,11 +270,9 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
                 observation.Remove(old);
             }
 
-            slew = factory!.GetItem<SlewScopeToRaDec>();
-            filterSwitch = factory.GetItem<SwitchFilter>();
+            filterSwitch = factory!.GetItem<SwitchFilter>();
             exposure = factory.GetItem<TakeExposure>();
             exposure.ImageType = "LIGHT";
-            observation.Add(slew);
             observation.Add(filterSwitch);
             observation.Add(exposure);
             return true;
@@ -271,7 +293,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         EnsureObservationItems();
     }
 
-    /// <summary>Give empty slots the usual steps once: Center and Start Guiding before the exposures, Stop Guiding after.</summary>
+    /// <summary>Give empty slots the usual steps once: Slew, Center and Start Guiding to acquire a target, Stop Guiding to release it.</summary>
     public void EnsureSeeded() {
         if (Seeded) {
             return;
@@ -282,13 +304,14 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         }
 
         try {
-            if (beforeTarget.GetItemsSnapshot().Count == 0) {
-                beforeTarget.Add(factory!.GetItem<Center>());
-                beforeTarget.Add(factory.GetItem<StartGuiding>());
+            if (acquireTarget.GetItemsSnapshot().Count == 0) {
+                acquireTarget.Add(factory!.GetItem<SlewScopeToRaDec>()); // inherits this instruction's target
+                acquireTarget.Add(factory.GetItem<Center>());
+                acquireTarget.Add(factory.GetItem<StartGuiding>());
             }
 
-            if (afterTarget.GetItemsSnapshot().Count == 0) {
-                afterTarget.Add(factory!.GetItem<StopGuiding>());
+            if (releaseTarget.GetItemsSnapshot().Count == 0) {
+                releaseTarget.Add(factory!.GetItem<StopGuiding>());
             }
 
             Seeded = true;
@@ -307,8 +330,10 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             Seeded = Seeded,
         };
         clone.Items.Clear();
-        clone.beforeTarget = CloneSlot(beforeTarget, BeforeTargetName);
-        clone.afterTarget = CloneSlot(afterTarget, AfterTargetName);
+        clone.acquireTarget = CloneSlot(acquireTarget, AcquireTargetName);
+        clone.beforeExposures = CloneSlot(beforeExposures, BeforeExposuresName);
+        clone.afterExposures = CloneSlot(afterExposures, AfterExposuresName);
+        clone.releaseTarget = CloneSlot(releaseTarget, ReleaseTargetName);
         clone.whenIdle = CloneSlot(whenIdle, WhenIdleName);
         clone.ShowSlots();
         return clone;
@@ -321,6 +346,13 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
     }
 
     public override TimeSpan GetEstimatedDuration() => TimeSpan.FromSeconds(WaitSeconds);
+
+    /// <summary>A (re)started sequence holds no target: the first task acquires.</summary>
+    public override void ResetProgress() {
+        held = null;
+        RaisePropertyChanged(nameof(HeldTarget));
+        base.ResetProgress();
+    }
 
     // ---- validation --------------------------------------------------------------------------------
 
@@ -369,6 +401,13 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             var handle = await agent.ClaimNextTaskAsync(TimeSpan.FromSeconds(WaitSeconds), token);
 
             if (handle == null) {
+                if (held != null) {
+                    ObservationStatus = $"{held.Value.Name}: releasing";
+                    await RunSlotAsync(releaseTarget, progress, token);
+                    SetHeld(null);
+                    ObservationStatus = string.Empty;
+                }
+
                 await RunSlotAsync(whenIdle, progress, token);
                 Outcome($"no task within {WaitSeconds}s");
                 return;
@@ -433,19 +472,29 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             programItems = await OnUiThreadAsync(() => LoadProgramItems(factory!, program));
         }
 
+        // the same target as the task before (within SameTargetArcmin) stays acquired: no release, and no acquire as
+        // long as the mount still tracks it; anything else is a new target
+        var sameTarget = held is { } h && Astro.SeparationDeg(h.RaDeg, h.DecDeg, plan.RaJ2000Deg, plan.DecJ2000Deg) * 60 <= SameTargetArcmin;
+        var acquire = !sameTarget || plan.NeedsSlew;
+        Active = new TaskContext(plan, plan.Parameters);
+
+        if (held != null && !sameTarget) {
+            ObservationStatus = $"{held.Value.Name}: releasing";
+            await RunSlotAsync(releaseTarget, progress, token);
+            SetHeld(null);
+        }
+
         // point everything under this instruction at the task: the children re-read their context the way they do
         // when a target's coordinates are edited
         await OnUiThreadAsync(() => {
             Target.TargetName = plan.TargetName;
             Target.InputCoordinates.Coordinates = coordinates;
             Target.PositionAngle = plan.RotationDeg ?? 0;
-            slew!.Coordinates.Coordinates = coordinates;
             RefreshNighttime();
             base.AfterParentChanged();
             return 0;
         });
 
-        Active = new TaskContext(plan, plan.Parameters);
         var dither = plan.DitherEvery is { } every ? OverrideDither(every) : null;
 
         // the task's cancel from the service stops the N.I.N.A. instructions too. N.I.N.A. cancels its own sequences
@@ -475,19 +524,21 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         try {
             await OnUiThreadAsync(() => { observation.ResetProgress(); return 0; });
 
-            if (plan.NeedsSlew && programItems.Count == 0) {
-                ObservationStatus = $"{plan.TargetName}: slewing";
-                await RunItemAsync(slew!, steps, progress, ct);
-            } else if (!plan.NeedsSlew) {
-                await handle.ProgressAsync(0.0, $"already on {plan.TargetName}, not slewing");
+            if (acquire) {
+                ObservationStatus = $"{plan.TargetName}: acquiring";
+                await RunSlotAsync(acquireTarget, progress, ct, steps);
+            } else {
+                await handle.ProgressAsync(0.0, $"already on {plan.TargetName}, not acquiring again");
             }
+
+            SetHeld((plan.TargetName, plan.RaJ2000Deg, plan.DecJ2000Deg));
 
             if (plan.FramesHeld > 0) {
                 await handle.EventAsync($"{plan.TaskName}: the service holds {plan.FramesHeld} of {plan.TotalFrames} frames; taking the rest");
             }
 
-            ObservationStatus = $"{plan.TargetName}: before target";
-            await RunSlotAsync(beforeTarget, progress, ct, steps);
+            ObservationStatus = $"{plan.TargetName}: before exposures";
+            await RunSlotAsync(beforeExposures, progress, ct, steps);
 
             if (programItems.Count > 0) {
                 // the program's own instructions take the frames: slots are numbered as the frames come
@@ -501,8 +552,8 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
                 await RunExposuresAsync(plugin, handle, plan, filters, progress, ct, steps);
             }
 
-            ObservationStatus = $"{plan.TargetName}: after target";
-            await RunSlotAsync(afterTarget, progress, ct, steps);
+            ObservationStatus = $"{plan.TargetName}: after exposures";
+            await RunSlotAsync(afterExposures, progress, ct, steps);
         } finally {
             Active = null;
             dither?.Invoke();
@@ -518,6 +569,11 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         }
 
         token.ThrowIfCancellationRequested();
+    }
+
+    private void SetHeld((string Name, double RaDeg, double DecDeg)? value) {
+        held = value;
+        RaisePropertyChanged(nameof(HeldTarget));
     }
 
     private async Task RunExposuresAsync(Plugin plugin, TaskHandle handle, TaskPlan plan, List<FilterInfo> filters, IProgress<ApplicationStatus> progress, CancellationToken ct, Steps steps) {

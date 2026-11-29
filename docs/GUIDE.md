@@ -1,0 +1,164 @@
+# Running a site from the Advanced Sequencer
+
+This is the operator's guide to letting the observatory service drive a N.I.N.A. rig through the
+Advanced Sequencer. The service decides **what** to observe. Your sequence decides **how** your rig
+observes. N.I.N.A. does the mechanics. Once the sequence is built you rarely touch it again; the
+request list on the service is what changes from night to night.
+
+## 1. Two ways to run tasks
+
+| | Agent runs tasks | Sequence runs tasks |
+|---|---|---|
+| Who starts a task | the plugin, as soon as its turn comes | your sequence, when it reaches *Run next observation* |
+| Centering, guiding, flips, dither, focus | none; slew and expose only | whatever your sequence does |
+| Good for | a bench rig, a test | a real night |
+| Switch | *Tasks run by the sequence* off | *Tasks run by the sequence* on |
+
+The rest of this guide is about the second way.
+
+## 2. Set up the plugin once
+
+Options › Plugins › Telescope Control.
+
+1. **Connection**: service URL, site id, agent token (minted on the site's *Agent tokens* page). Connect.
+2. **Control**: turn *Telemetry only* off (otherwise the site only reports and never accepts tasks).
+   Turn **Tasks run by the sequence** on. Tasks are now accepted and queued, and wait for your sequence.
+3. **Frames**: leave *Share saved frames* on. Every frame N.I.N.A. saves is announced and uploaded when
+   the service asks; your own files are never touched.
+4. **Logs**: leave *Ship logs* and *N.I.N.A.'s log too* on. Lines go to the service on their own
+   connection and are kept with the night. *Level sent* at info is right for normal use.
+5. Press **Install template** in the Control section. This writes *Telescope Control observe* into
+   N.I.N.A.'s template folder. It appears in the sequencer's template panel (restart N.I.N.A. if it
+   does not).
+
+## 3. Build the sequence
+
+Open the Advanced Sequencer. Build your night as you always would, then drop the template between
+your start and end steps:
+
+```
+Start
+  Unpark, cool camera, open roof, wait for dusk        ← yours
+Target area
+  Telescope Control observe                            ← the template
+    condition: While connected to the service
+    triggers:  Meridian Flip · Dither After Exposures ·
+               Autofocus After Filter Change · Autofocus After Temperature Change
+    └─ Run next observation
+         Acquire target:   Slew to target · Center · Start Guiding   ← when the mount is not on it
+         Before exposures: (empty)                                   ← every task
+         Observation:      Switch Filter · Take Exposure             (the plugin's own, leave alone)
+         After exposures:  (empty)                                   ← every task
+         Release target:   Stop Guiding                              ← when leaving the target
+         When idle:        (empty)                                   ← after an empty wait
+End
+  Stop guiding, park, warm camera, close roof          ← yours
+```
+
+The slots are named for the moment the plugin wants something from the rig. The plugin itself only
+changes filters and takes exposures; it never moves the mount. **Acquire target** runs when the
+task's target is not the one the rig holds, or the mount has drifted off it. Consecutive tasks on the
+same target acquire once and keep guiding. **Release target** runs when the next task is somewhere
+else, or no task came within the wait. **Before** and **After exposures** run every task.
+
+Then make it yours:
+
+- **No guider?** Delete Start Guiding and Stop Guiding. **Rotator?** Replace Center with Center and
+  Rotate; the task's rotation flows into it. **Want a focus run per target?** Put Run Autofocus in
+  Acquire target. **Want to re-center before every task?** Put a Center in Before exposures. An
+  emptied slot stays empty; the plugin seeds a slot only once, when the block is first dropped in.
+  Empty Acquire target and nothing moves the mount at all.
+- **Triggers** belong on the loop container (where the template puts them) or any container above.
+  They fire between every step the block runs, including between frames, exactly as they do between
+  your own instructions. Adjust Dither's *after exposures* and the autofocus thresholds to taste.
+- **Ending the night.** The loop runs while the plugin is connected. Set *End after N min idle* on the
+  condition if you want the sequence to move on to your end steps after a quiet stretch, or add your
+  usual conditions (sun altitude, safety monitor, time) beside it. *When idle* runs each time the
+  block waited its full *Wait* (60 s by default) with no task; most people leave it empty.
+- **Observation** is the block's own machinery. Its three steps show live values and progress while
+  a task runs. Editing them does nothing lasting: the block overwrites them per task.
+
+Save the sequence. Validation will complain until the plugin is connected and *Tasks run by the
+sequence* is on; that is expected on a cold start.
+
+## 4. What happens when a task runs
+
+1. The block waits up to *Wait* seconds for the service to hand it a task. With none it runs *When
+   idle* and returns, and the loop decides what to do next.
+2. It points its target at the task: name, J2000 coordinates and, if given, rotation. Everything
+   inside the block reads that target the way it reads a hand-made one, including the file pattern.
+3. If the rig holds a different target, **Release target** runs. If it is not on this one,
+   **Acquire target** runs. Then **Before exposures**.
+4. One frame at a time: filter change if needed, exposure time, binning, gain and offset from the
+   request, Take Exposure. Triggers above get their look before and after each step, so a flip,
+   dither or refocus happens where it would in your own sequence. Each frame is stamped with the
+   task and its slot number, announced to the service, and uploaded when asked.
+5. **After exposures**, then the block reports the outcome and returns, still holding the target.
+   The loop comes round again; the next task on the same target skips the acquire.
+
+A task whose observing window has already closed is skipped with a note. A task handed back after a
+reconnect only takes the frames the service does not hold yet. A filter the wheel lacks is reported
+and the frame taken through the current filter.
+
+## 5. What a request can ask for
+
+Besides the target and the exposure list, a request may carry these. All are optional; absent means
+"the site's own policy", which is whatever your sequence does.
+
+| Field | Where it goes |
+|---|---|
+| `rotation_deg` on the target | the target's position angle; Center and Rotate uses it |
+| `binning`, `gain`, `offset` on an exposure | the Take Exposure for those frames |
+| `dither_every` on the task | the nearest Dither trigger, for that task only |
+| `guide` on the task | a parameter, `yes` or `no`, for your logic to branch on |
+| `parameters` on the task | free names and values for your logic to branch on |
+
+To branch, drop an **If task parameter** container (category *Telescope Control*) into any slot and
+put the steps inside it. It runs them only when the running task has that parameter
+with that value. Tick *not* to invert. Names available: the request's free parameters, plus `guide`,
+`dither_every`, `rotation_deg`, `task` (its name), `target` and `program`. Examples:
+
+- *when `guide` is `no` · not* around Start Guiding: guide unless the request says not to.
+- *when `program` is `survey`* around a short Run Autofocus: focus only for survey requests.
+- *when `depth` is `deep`* around a second Center: re-center before a long run.
+
+Outside a task the container never runs, so it is safe anywhere.
+
+## 6. Watching it
+
+- **In N.I.N.A.** the block's header shows what it is doing (`M 34: exposing Ha 300s (3/12)`), which
+  target it holds, and the last outcome. The Observation steps show N.I.N.A.'s own progress.
+- **On the service** the task shows running, its frame count, and the frames as they land. The
+  sequencer entity's `runner` reads `sequence` while the block is waiting or running and `waiting`
+  when tasks are queued but no sequence has reached the block. That second state is the one to look
+  for when nothing seems to happen: the plugin is in hand-off mode and the sequence is not running.
+- **Logs** for the site show your plugin's lines and N.I.N.A.'s on one timeline with the service's
+  events, filterable by source (`nina.camera`, `plugin.tasks`, …), level, task and text. If something
+  looked wrong, ask for more from the site's log page: a source and a level for up to an hour. The
+  plugin answers from then on without changing your N.I.N.A. log settings. After a crash the last
+  quarter hour is sent in full detail at the next start.
+
+## 7. Stopping and cancelling
+
+- **Stop in N.I.N.A.** ends the current task as *cancelled by the host*. The service hands it over
+  again later.
+- **Cancel or edit a request on the service** cancels the running task's N.I.N.A. steps cleanly and
+  the block moves on.
+- **Disconnecting the plugin** lets final task statuses leave first, then drops the connection. The
+  loop condition goes false and your end steps run.
+- **Switching *Tasks run by the sequence* off** mid-night makes the agent take over whatever is queued,
+  slew-and-expose only. Switch it back on and the block resumes.
+
+## 8. If it does not work
+
+| Symptom | Likely cause |
+|---|---|
+| Validation: *set "Tasks run by the sequence"* | the switch is off; the agent is running tasks itself |
+| Validation: *not connected to the service* | connect in the plugin options, or wait for the auto-connect |
+| Tasks queue on the service, `runner` reads `waiting` | the sequence is not running, or the loop never reaches the block |
+| Block returns at once with *skipped* | the task's window had closed by the time it was claimed |
+| Frames not on the service | *Share saved frames* off, or the site has not granted the upload yet; see *Frames* status |
+| Block waits, says the plugin is not loaded | the plugin failed to load; see N.I.N.A.'s log |
+| Nothing in the service's log page | *Ship logs* off, or the plugin has not connected since it was turned on |
+
+When in doubt, read the night back from the service's log page before opening N.I.N.A.'s files.
