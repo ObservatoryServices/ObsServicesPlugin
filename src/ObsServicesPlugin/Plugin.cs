@@ -33,6 +33,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     private readonly IDeviceSet devices;
     private readonly NinaSequencerHost? sequencerHost;
     private readonly NinaFrameSource? frameSource;
+    private readonly ISequenceMediator? sequenceMediator;
     private readonly object gate = new();
     private NinaSiteAgent? agent;
     private FrameSpool? spool;
@@ -64,6 +65,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     public Plugin(IProfileService profiles, IDeviceSet devices, IImageSaveMediator? imageSave = null, ISequenceMediator? sequence = null) {
         this.profiles = profiles;
         this.devices = devices;
+        sequenceMediator = sequence;
         sequencerHost = devices.Sequencer as NinaSequencerHost;
         Settings = new Settings(profiles, Guid.Parse(Identifier));
         Current = this;
@@ -77,6 +79,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
 
         ConnectCommand = new AsyncRelayCommand(ConnectAsync, () => !IsConnected);
         DisconnectCommand = new AsyncRelayCommand(DisconnectAsync, () => IsConnected);
+        InstallTemplateCommand = new AsyncRelayCommand(InstallTemplateAsync);
         profiles.ProfileChanged += OnProfileChanged;
     }
 
@@ -410,6 +413,38 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         frameSource?.Dispose();
         await DisconnectAsync();
         CloseLogs();
+    }
+
+    // ---- sequence template -------------------------------------------------------------------------
+
+    public ICommand InstallTemplateCommand { get; }
+
+    private string templateStatus = string.Empty;
+
+    /// <summary>What the last template install did, for the options page.</summary>
+    public string TemplateStatus {
+        get => templateStatus;
+        private set {
+            templateStatus = value;
+            Raise();
+        }
+    }
+
+    /// <summary>Write the "Telescope Control observe" template into N.I.N.A.'s template folder (overwriting an earlier copy).</summary>
+    public async Task InstallTemplateAsync() {
+        if (sequenceMediator == null) {
+            TemplateStatus = "The sequencer is not available in this host.";
+            return;
+        }
+
+        try {
+            var path = await ObsServicesPlugin.Sequencer.SequenceTemplates.InstallObserveTemplateAsync(profiles, sequenceMediator, CancellationToken.None);
+            TemplateStatus = $"Installed {Path.GetFileName(path)} in {Path.GetDirectoryName(path)}. It appears under the sequencer's templates (restart N.I.N.A. if it does not).";
+            Logger.Info($"[ObsServices] sequence template written to {path}");
+        } catch (Exception e) {
+            TemplateStatus = $"Could not install the template: {e.Message}";
+            Logger.Warning($"[ObsServices] sequence template: {e.Message}");
+        }
     }
 
     // ---- logs --------------------------------------------------------------------------------------

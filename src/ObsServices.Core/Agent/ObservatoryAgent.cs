@@ -432,10 +432,15 @@ public class ObservatoryAgent : SiteAgent {
         var mount = devices.Mount;
         var frames = task.Sequence.SelectMany(e => Enumerable.Repeat(e, Math.Max(0, e.Count))).ToList();
         var have = task.Have.Where(i => i >= 0 && i < frames.Count).ToHashSet();
-        var exposures = frames.Select((f, i) => new PlannedExposure(i, f.Seconds, f.FilterFor(Binding.FilterWheelEntity))).Where(p => !have.Contains(p.Index)).ToList();
+        var exposures = frames.Select((f, i) => new PlannedExposure(i, f.Seconds, f.FilterFor(Binding.FilterWheelEntity), f.Binning, f.Gain, f.Offset, f.ReadoutMode)).Where(p => !have.Contains(p.Index)).ToList();
         var reading = mount?.Read();
         var needsSlew = exposures.Count > 0 && (reading == null || AlreadyOn(reading, task.Target.RaDeg, task.Target.DecDeg) == null);
-        return new TaskPlan(task.Id, task.Name, task.Target.Name, task.Target.RaDeg, task.Target.DecDeg, needsSlew, handle.Attempt, frames.Count, have.Count, exposures);
+        return new TaskPlan(task.Id, task.Name, task.Target.Name, task.Target.RaDeg, task.Target.DecDeg, needsSlew, handle.Attempt, frames.Count, have.Count, exposures) {
+            RotationDeg = task.Target.RotationDeg,
+            Guide = task.Guide,
+            DitherEvery = task.DitherEvery,
+            Parameters = TaskPlan.ParametersOf(task),
+        };
     }
 
     /// <summary>The mount's distance from the target, degrees, when it is tracking within <see cref="ObservatoryAgentOptions.SlewToleranceArcmin"/> of it; null when a slew is due.</summary>
@@ -802,10 +807,55 @@ public class ObservatoryAgent : SiteAgent {
 }
 
 /// <summary>One exposure a host has to take for a task: its slot, length and filter label (null: whatever is in place).</summary>
-public sealed record PlannedExposure(int Index, double Seconds, string? Filter);
+public sealed record PlannedExposure(int Index, double Seconds, string? Filter, int? Binning = null, int? Gain = null, int? Offset = null, int? ReadoutMode = null);
 
 /// <summary>A claimed task, laid out for a host that runs it with its own instructions. See <see cref="ObservatoryAgent.PlanTask"/>.</summary>
 public sealed record TaskPlan(string TaskId, string TaskName, string TargetName, double RaJ2000Deg, double DecJ2000Deg, bool NeedsSlew, int Attempt, int TotalFrames, int FramesHeld, IReadOnlyList<PlannedExposure> Exposures) {
     /// <summary>Nothing to take: the service holds every frame already.</summary>
     public bool NothingLeft => Exposures.Count == 0;
+
+    /// <summary>Camera rotation asked for, degrees east of north, or null.</summary>
+    public double? RotationDeg { get; init; }
+
+    public bool? Guide { get; init; }
+
+    public int? DitherEvery { get; init; }
+
+    /// <summary>
+    /// Everything a host's own logic may branch on, by name: the task's free parameters plus the typed fields under
+    /// fixed names (<c>guide</c> as <c>yes</c>/<c>no</c>, <c>dither_every</c>, <c>rotation_deg</c>, <c>task</c>,
+    /// <c>target</c>, <c>program</c>). Keys compare case-insensitively.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Parameters { get; init; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    public static IReadOnlyDictionary<string, string> ParametersOf(ObservationTask task) {
+        var p = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (task.Parameters != null) {
+            foreach (var (k, v) in task.Parameters) {
+                p[k] = v;
+            }
+        }
+
+        p["task"] = task.Name;
+        p["target"] = task.Target.Name;
+
+        if (task.Guide is { } g) {
+            p["guide"] = g ? "yes" : "no";
+        }
+
+        if (task.DitherEvery is { } d) {
+            p["dither_every"] = d.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        if (task.Target.RotationDeg is { } r) {
+            p["rotation_deg"] = r.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        if (task.Program != null) {
+            p["program"] = task.Program.Format;
+        }
+
+        return p;
+    }
 }

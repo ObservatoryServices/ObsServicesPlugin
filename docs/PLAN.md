@@ -447,3 +447,35 @@ Open: the detail stream after a crash is chosen by the floor of now, not the flo
 boost back then is sent twice; harmless). Nothing is sent while the agent is disconnected even though the HTTP
 path would work: the shipper lives in `RunAsync`, which is the plugin's "connected" switch.
 
+## Run next observation, fixed shape (2026-11-28)
+
+The phase 1/2 block built a target container per task and added/removed it from the tree while the sequence ran.
+That was the shakiest part of the design (collection changes under a live tree view, dispatcher hops, a temporary
+container's cancel relay, a `Remove` racing N.I.N.A.'s own teardown). Replaced:
+
+- The block is the target container itself (`IDeepSkyObjectContainer`: `Target`, `NighttimeData`). Per task it sets
+  the target's name, coordinates and position angle and calls `AfterParentChanged()` so children re-read context.
+- Fixed children: Before target, **Observation** (the block's own Slew, Switch Filter, Take Exposure from the factory,
+  rebuilt on load, never trusted from a file), After target, When idle. Recognised by name on load; by position for
+  phase-2 files. Only properties change at run time.
+- Steps run through `RunStepAsync`: reset, run the triggers of every container up the parent chain
+  (`ITriggerable.RunTriggers`), `item.Run`, `RunTriggersAfter` up the chain, fail on FAILED. This is what
+  `SequentialStrategy` does per item, so the loop's meridian flip, dither and autofocus triggers fire between frames.
+- Programs (`nina.template`, `nina.target`): their items are detached from the deserialised container, attached to
+  Observation as parent (not added to the tree) and run through the same loop; `MarkCounting` numbers their frames.
+- Seeding: a freshly dropped block (Clone of the sidebar prototype, `Seeded` false) gets Center + Start Guiding before
+  and Stop Guiding after on its first `AfterParentChanged`; `Seeded` is saved, and set on load, so edits stick.
+- Task knobs (protocol v8, all optional): `target.rotation_deg` → `Target.PositionAngle`; `exposure.binning/gain/
+  offset/readout_mode` → Take Exposure (readout not applied yet: no property on the item); `task.dither_every` →
+  the nearest `DitherAfterExposures.AfterExposures` for the task's duration; `task.guide` and free `parameters`
+  → `TaskPlan.Parameters` (typed knobs under fixed names) → `RunNextObservation.Active` → `IfTaskParameter`.
+- New: `IfTaskParameter` (conditional container, Key/Value/Invert, children SKIPPED when it does not match),
+  `ServiceConnectedCondition` (loop while the plugin is connected; optional idle minutes), `SequenceTemplates`
+  (writes "Telescope Control observe" via `ISequenceMediator.SaveContainer` into the profile's template folder;
+  button on the options page).
+- Not done: publishing task parameters as N.I.N.A. 3.3 expression symbols (`ISymbolBroker` is MEF-importable and
+  `ExternalScript` shows the pattern); skipped because the nina-3.2 branch has no symbol system. Slot conditions are
+  ignored (triggers on slots run, since the walk starts at the item's parent). Agent mode ignores the new knobs.
+- Service side to add: `rotation_deg` on the target; `binning`, `gain`, `offset`, `readout_mode` on an exposure;
+  `guide`, `dither_every`, `parameters` on the task. The plugin parses them today and treats absence as "site policy".
+

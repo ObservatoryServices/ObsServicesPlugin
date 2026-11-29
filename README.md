@@ -55,33 +55,55 @@ tests/ObsServicesPlugin.Tests N.I.N.A.-hosted tests; need the Windows desktop ru
 
 By default the agent runs tasks itself. Tick **Tasks run by the sequence** and it only accepts and queues them; a
 **Run next observation** instruction (category *Telescope Control*) placed in a loop in the Advanced Sequencer claims
-the next task, builds a target container with N.I.N.A.'s own Slew, Switch Filter and Take Exposure steps, runs it as
-its child so the enclosing sequence's triggers (meridian flip, autofocus, dither, centering) apply, and reports
-progress and the outcome on the task entity. It returns after one task, or after waiting its *Wait* (60 s) for none,
-so the loop's own conditions (sun altitude, safety monitor, time) end the night and the user's start and end steps
-bracket it:
+the next task and runs it with N.I.N.A.'s own instructions, reporting progress and the outcome on the task entity. It
+returns after one task, or after waiting its *Wait* (60 s) for none, so the loop's own conditions end the night and
+the user's start and end steps bracket it. The division of labour: the **service says what** (target, exposures,
+window, and the knobs below), the **sequence says how** (centering, guiding, flips, dithering, focus) and
+**N.I.N.A. does the mechanics**. A well-built sequence is reused for every request.
 
 ```
-Start:  cool, unpark, open roof              (yours)
-Loop while sun altitude < -12° and safe
-  └─ Run next observation                    (ours)
-End:    park, warm, close roof               (yours)
+Start:  cool, unpark, open roof                                   (yours)
+Loop while connected to the service   [meridian flip, dither, autofocus triggers]
+  └─ Run next observation                                         (ours)
+       ├─ Before target:  Center, Start guiding                   (seeded, yours to edit)
+       ├─ Observation:    Slew, Switch filter, Take exposure      (ours, set per task)
+       ├─ After target:   Stop guiding                            (seeded, yours to edit)
+       └─ When idle                                               (yours)
+End:    park, warm, close roof                                    (yours)
 ```
 
-The instruction has three slots for your own steps, shown as its children: **Before target** runs after the slew
-and before the exposures (Center and rotate, autofocus, start guiding), **After target** after the last exposure,
-**When idle** when the wait ended with no task (park and warm after a long idle, or nothing). Before and After
-target run as copies inside the task's own container, so they see its target and show their progress there while
-your originals stay as written. A task that carries a `nina.template` program runs the template's steps after Before
-target; a `nina.target` program is run as the task's own container, its frames numbered as they come; a
-`nina.sequence` program is skipped (a whole sequence cannot run inside a running one). The closed-window skip, `have`
-and the already-on-target test apply as in agent mode; a filter the wheel lacks is reported and the frame taken
-through the current one. Each exposure is marked with its slot just before N.I.N.A. takes
-it and the frame hook stamps `OBSTASK`/`OBSFRAME`/`OBSTRY` on the frame, so attribution and the spool work unchanged.
-The sequencer entity's `runner` property reads `agent`, `sequence` (the instruction is waiting or running) or
-`waiting` (hand-off mode, no instruction running) so the service can show tasks waiting for the sequence. Stopping
-the sequence mid-task reports it `cancelled by the host`; a stop from the service cancels the N.I.N.A. steps.
-Telemetry, the queue, frames and uploads stay with the agent whether or not a sequence runs.
+The instruction has a **fixed shape**: nothing is added to or removed from the sequence while it runs. It is itself the
+target container, so when a task is claimed its name, coordinates and rotation become the target that Center, Slew,
+Take Exposure, the file pattern and everything in the slots read, exactly as they read a hand-made target. The
+**Observation** slot holds the instruction's own Slew, Switch Filter and Take Exposure; per task it sets their
+coordinates, filter, exposure time, binning, gain and offset and runs them in a loop, one Take Exposure per frame.
+Around every step it runs the triggers of every enclosing container the way N.I.N.A.'s own sequential strategy
+does, so a meridian flip, dither or autofocus trigger on the loop fires between frames. **Before target** and
+**After target** run where they are; a freshly dropped instruction seeds them with Center, Start Guiding and Stop
+Guiding, which you edit or delete (an emptied slot stays empty). **When idle** runs when the wait ended with no task.
+A task that carries a `nina.template` or `nina.target` program runs that program's steps after Before target instead
+of the slew and exposures, its frames numbered as they come; a `nina.sequence` program is skipped.
+
+**Install template** on the options page writes a *Telescope Control observe* template into N.I.N.A.'s template
+folder: the loop above with Meridian Flip, Dither After Exposures, Autofocus After Filter Change and Autofocus After
+Temperature Change triggers, the **While connected to the service** condition (optionally ending after so many idle
+minutes), and a seeded Run next observation. Drop it between your own start and end steps and edit it like any sequence.
+
+**Parameters from the request** reach the sequence three ways. The target context carries name, coordinates and
+`rotation_deg`. The Observation steps take an exposure's `binning`, `gain`, `offset` (and the task's `dither_every`,
+which the nearest Dither trigger follows for that task). Everything else is a name the user's own logic can branch
+on with the **If task parameter** container: the request's free `parameters`, plus `guide` (`yes`/`no`),
+`dither_every`, `rotation_deg`, `task`, `target` and `program` under fixed names. The container runs its steps when the
+parameter is present (and equal to the value, when one is given), or the opposite with *not* ticked; outside a task
+it never runs. All of these are optional in the request and absent by default.
+
+The closed-window skip, `have` and the already-on-target test apply as in agent mode; a filter the wheel lacks is
+reported and the frame taken through the current one. Each exposure is marked with its slot just before N.I.N.A.
+takes it and the frame hook stamps `OBSTASK`/`OBSFRAME`/`OBSTRY` on the frame, so attribution and the spool work
+unchanged. The sequencer entity's `runner` property reads `agent`, `sequence` (the instruction is waiting or running)
+or `waiting` (hand-off mode, no instruction running). Stopping the sequence mid-task reports it `cancelled by the
+host`; a stop from the service cancels the N.I.N.A. steps. Telemetry, the queue, frames and uploads stay with the
+agent whether or not a sequence runs.
 
 ## Programs and the sequencer entity (protocol v4)
 

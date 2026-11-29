@@ -1,6 +1,7 @@
 using System.Text.Json;
 using NUnit.Framework;
 using ObsServices.Core;
+using ObsServices.Core.Agent;
 using ObsServices.Core.Protocol;
 
 namespace ObsServices.Core.Tests;
@@ -275,6 +276,21 @@ public class ProtocolTests {
         Assert.That(Logs.Covers("plugin", "plugins"), Is.False);
         Assert.That(Logs.Capability, Is.EqualTo("logs"));
         Assert.That(ProtocolJson.Version, Is.EqualTo(8));
+    }
+
+    [Test]
+    public void TaskKnobsAndParametersAreV8() {
+        var assign = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"M 34","ra_deg":10,"dec_deg":41,"rotation_deg":12.5},"sequence":[{"filter":"Ha","seconds":300,"count":2,"binning":2,"gain":100,"offset":10,"readout_mode":1}],"guide":false,"dither_every":3,"parameters":{"Program":"survey","depth":"deep"}}""");
+        var t = assign.Task;
+        Assert.That(t.Target.RotationDeg, Is.EqualTo(12.5));
+        Assert.That((t.Sequence[0].Binning, t.Sequence[0].Gain, t.Sequence[0].Offset, t.Sequence[0].ReadoutMode), Is.EqualTo(((int?)2, (int?)100, (int?)10, (int?)1)));
+        Assert.That((t.Guide, t.DitherEvery), Is.EqualTo(((bool?)false, (int?)3)));
+        var p = TaskPlan.ParametersOf(t);
+        Assert.That((p["program"], p["DEPTH"], p["guide"], p["dither_every"], p["rotation_deg"], p["target"]), Is.EqualTo(("survey", "deep", "no", "3", "12.5", "M 34")), "free parameters, typed knobs under fixed names, case-insensitive");
+
+        var plain = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"x","ra_deg":0,"dec_deg":0},"sequence":[{"filter":"L","seconds":1}]}""");
+        Assert.That((plain.Task.Target.RotationDeg, plain.Task.Sequence[0].Binning, plain.Task.Guide, plain.Task.Parameters), Is.EqualTo(((double?)null, (int?)null, (bool?)null, (Dictionary<string, string>?)null)), "all optional");
+        Assert.That(TaskPlan.ParametersOf(plain.Task).ContainsKey("guide"), Is.False);
     }
 
     [Test]
