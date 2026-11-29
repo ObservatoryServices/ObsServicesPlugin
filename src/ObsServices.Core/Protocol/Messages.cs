@@ -322,6 +322,7 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
             "command" => node.Deserialize<Command>(inner),
             "image_grant" => node.Deserialize<ImageGrant>(inner),
             "image_release" => node.Deserialize<ImageRelease>(inner),
+            "log_level" => node.Deserialize<LogLevelRequest>(inner),
             _ => throw new JsonException($"unknown down message type `{type}`"),
         };
     }
@@ -336,6 +337,7 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
             Command c => ("command", c),
             ImageGrant g => ("image_grant", g),
             ImageRelease r => ("image_release", r),
+            LogLevelRequest l => ("log_level", l),
             _ => throw new JsonException($"unknown down message {value.GetType().Name}"),
         };
         var node = JsonSerializer.SerializeToNode(payload, payload.GetType(), ProtocolJson.Options) as JsonObject ?? new JsonObject();
@@ -353,7 +355,7 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
 /// <summary>Serializer settings shared by every protocol type.</summary>
 public static class ProtocolJson {
     /// <summary>Wire protocol version this library speaks.</summary>
-    public const int Version = 7;
+    public const int Version = 8;
 
     public static readonly JsonSerializerOptions Options = new() {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,

@@ -2,7 +2,12 @@
     x:Class="ObsServicesPlugin.Options"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="clr-namespace:ObsServicesPlugin">
+    xmlns:local="clr-namespace:ObsServicesPlugin"
+    xmlns:seq="clr-namespace:ObsServicesPlugin.Sequencer"
+    xmlns:seqItem="clr-namespace:NINA.Sequencer.SequenceItem;assembly=NINA.Sequencer"
+    xmlns:container="clr-namespace:NINA.Sequencer.Container;assembly=NINA.Sequencer"
+    xmlns:view="clr-namespace:NINA.View.Sequencer;assembly=NINA.Sequencer"
+    xmlns:mini="clr-namespace:NINA.View.Sequencer.MiniSequencer;assembly=NINA.Sequencer">
 
     <!-- N.I.N.A. shows the template keyed "<plugin title>_Options" on the plugin's page in Options > Plugins.
          The key must equal the Title in Plugin.props followed by _Options; PluginTests checks that.
@@ -13,6 +18,46 @@
          Style on a TextBlock or TextBox would replace N.I.N.A.'s implicit theme style, and keys in this dictionary
          could shadow N.I.N.A.'s own. -->
 
+
+    <!-- The "Run next observation" instruction. N.I.N.A. picks an item's template by exact type (falling back to the
+         generic container template, which in the 3.3 tree view renders a container's children as tree nodes). This
+         template renders the instruction as a block whose content is its children inline: the three slots as ordinary
+         containers (drop zones, conditions, triggers) and, while a task runs, that task's container. -->
+    <DataTemplate DataType="{x:Type seq:RunNextObservation}">
+        <view:SequenceBlockView>
+            <view:SequenceBlockView.SequenceItemContent>
+                <StackPanel Orientation="Vertical">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock VerticalAlignment="Center" Text="Wait for a task up to" />
+                        <TextBox Width="50" Margin="5,0,0,0" VerticalAlignment="Center" Text="{Binding WaitSeconds, UpdateSourceTrigger=LostFocus}" />
+                        <TextBlock Margin="3,0,0,0" VerticalAlignment="Center" Text="s, then let the loop decide" />
+                        <TextBlock Margin="15,0,0,0" VerticalAlignment="Center" Opacity="0.8" Text="{Binding LastOutcome}" />
+                    </StackPanel>
+                    <ItemsControl Margin="0,6,0,0" Focusable="False" ItemsSource="{Binding Items}">
+                        <ItemsControl.Resources>
+                            <DataTemplate DataType="{x:Type seqItem:SequenceItem}">
+                                <view:SequenceBlockView />
+                            </DataTemplate>
+                            <DataTemplate DataType="{x:Type container:SequenceContainer}">
+                                <view:SequenceContainerView />
+                            </DataTemplate>
+                            <DataTemplate DataType="{x:Type container:DeepSkyObjectContainer}">
+                                <view:SequenceContainerView />
+                            </DataTemplate>
+                        </ItemsControl.Resources>
+                    </ItemsControl>
+                </StackPanel>
+            </view:SequenceBlockView.SequenceItemContent>
+        </view:SequenceBlockView>
+    </DataTemplate>
+
+    <DataTemplate x:Key="ObsServicesPlugin.Sequencer.RunNextObservation_Mini">
+        <mini:MiniSequenceItem>
+            <mini:MiniSequenceItem.SequenceItemContent>
+                <TextBlock VerticalAlignment="Center" Text="{Binding LastOutcome}" />
+            </mini:MiniSequenceItem.SequenceItemContent>
+        </mini:MiniSequenceItem>
+    </DataTemplate>
 
     <DataTemplate x:Key="Obs Services Test Plugin_Options" DataType="{x:Type local:Plugin}">
         <StackPanel Margin="0,10,0,0" Orientation="Vertical">
@@ -48,7 +93,14 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
-                    <!-- 22 Update from branch -->
+                    <!-- 23 Logs -->
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <!-- 29 Update from branch -->
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -157,34 +209,60 @@
                 <TextBlock Grid.Row="22" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Spool status" />
                 <TextBlock Grid.Row="22" Grid.Column="1" Margin="0,4" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="{Binding SpoolStatus}" />
 
-                <!-- ============================ Update from branch ============================ -->
-                <TextBlock Grid.Row="23" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,16,0,6" Text="Update from branch" />
+                <!-- ============================ Logs ============================ -->
+                <TextBlock Grid.Row="23" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,16,0,6" Text="Logs" />
 
-                <TextBlock Grid.Row="24" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Running build" />
-                <StackPanel Grid.Row="24" Grid.Column="1" Margin="0,4">
+                <TextBlock Grid.Row="24" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Ship logs" />
+                <DockPanel Grid.Row="24" Grid.Column="1" Margin="0,4">
+                    <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding ShipLogs}" />
+                    <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Send this plugin's log lines to the service, where they sit on one timeline with the site's events and frames. They travel on their own connection, never on the agent socket, and wait on disk through outages. Shipping starts at the next connect." />
+                </DockPanel>
+
+                <TextBlock Grid.Row="25" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="N.I.N.A.'s log too" />
+                <DockPanel Grid.Row="25" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShipLogs}">
+                    <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding ShipNinaLog}" />
+                    <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Everything N.I.N.A. writes to its own log, at the level below and finer when the service asks. After a crash, the last quarter hour is sent in full detail at the next start." />
+                </DockPanel>
+
+                <TextBlock Grid.Row="26" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Level sent" />
+                <DockPanel Grid.Row="26" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShipLogs}">
+                    <ComboBox DockPanel.Dock="Left" Width="110" VerticalAlignment="Center" ItemsSource="{Binding LogLevelChoices}" SelectedItem="{Binding LogLevelSent}" />
+                    <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Lines under this level stay on this machine unless the service asks for them for a while. Info tells the night's story; debug is for chasing a fault." />
+                </DockPanel>
+
+                <TextBlock Grid.Row="27" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Log folder" />
+                <TextBox Grid.Row="27" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" IsEnabled="{Binding ShipLogs}" Text="{Binding LogDirectory, UpdateSourceTrigger=LostFocus}" ToolTip="Where lines wait for the service, one file per run of N.I.N.A. Empty: %LOCALAPPDATA%\NINA\ObsServices\logs. Used from the next start." />
+
+                <TextBlock Grid.Row="28" Grid.Column="1" Margin="0,4" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="{Binding LogStatus}" />
+
+                <!-- ============================ Update from branch ============================ -->
+                <TextBlock Grid.Row="29" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,16,0,6" Text="Update from branch" />
+
+                <TextBlock Grid.Row="30" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Running build" />
+                <StackPanel Grid.Row="30" Grid.Column="1" Margin="0,4">
                     <TextBlock Opacity="0.8" TextWrapping="Wrap" Text="{Binding Updater.InstalledText, Mode=OneWay}" />
                     <TextBlock Margin="0,4,0,0" Opacity="0.8" TextWrapping="Wrap" Text="Update builds the plugin from a git branch while N.I.N.A. runs and stages it where N.I.N.A. installs plugins from at its next start. Needs git and the .NET SDK on this machine." />
                 </StackPanel>
 
-                <TextBlock Grid.Row="25" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Repository" />
-                <TextBox Grid.Row="25" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding UpdateRepositoryUrl, UpdateSourceTrigger=LostFocus}" ToolTip="The git URL to build from" />
+                <TextBlock Grid.Row="31" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Repository" />
+                <TextBox Grid.Row="31" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding UpdateRepositoryUrl, UpdateSourceTrigger=LostFocus}" ToolTip="The git URL to build from" />
 
-                <TextBlock Grid.Row="26" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Branch" />
-                <TextBox Grid.Row="26" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="160" HorizontalAlignment="Left" Text="{Binding UpdateBranch, UpdateSourceTrigger=LostFocus}" ToolTip="dev for N.I.N.A. 3.3, nina-3.2 for 3.2" />
+                <TextBlock Grid.Row="32" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Branch" />
+                <TextBox Grid.Row="32" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="160" HorizontalAlignment="Left" Text="{Binding UpdateBranch, UpdateSourceTrigger=LostFocus}" ToolTip="dev for N.I.N.A. 3.3, nina-3.2 for 3.2" />
 
-                <TextBlock Grid.Row="27" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Source folder (optional)" />
-                <StackPanel Grid.Row="27" Grid.Column="1" Margin="0,4">
+                <TextBlock Grid.Row="33" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Source folder (optional)" />
+                <StackPanel Grid.Row="33" Grid.Column="1" Margin="0,4">
                     <TextBox VerticalAlignment="Center" Text="{Binding UpdateSourceDirectory, UpdateSourceTrigger=LostFocus}" ToolTip="A checkout of your own to build from. Empty: the plugin keeps its own clone under %LOCALAPPDATA%\NINA\ObsServices\src." />
                     <TextBlock Margin="0,4,0,0" Opacity="0.8" TextWrapping="Wrap" Text="{Binding UpdateSourceDescription}" />
                 </StackPanel>
 
-                <TextBlock Grid.Row="28" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Check when connecting" />
-                <DockPanel Grid.Row="28" Grid.Column="1" Margin="0,4">
+                <TextBlock Grid.Row="34" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Check when connecting" />
+                <DockPanel Grid.Row="34" Grid.Column="1" Margin="0,4">
                     <CheckBox DockPanel.Dock="Left" VerticalAlignment="Center" IsChecked="{Binding CheckUpdatesOnConnect}" />
                     <TextBlock Margin="10,0,0,0" Opacity="0.8" TextWrapping="Wrap" VerticalAlignment="Center" Text="Fetch the branch on every connect and report how far behind this build is. Never builds on its own." />
                 </DockPanel>
 
-                <StackPanel Grid.Row="29" Grid.Column="1" Margin="0,8,0,4">
+                <StackPanel Grid.Row="35" Grid.Column="1" Margin="0,8,0,4">
                     <StackPanel Orientation="Horizontal">
                         <Button MinWidth="110" Margin="0,0,8,0" Command="{Binding Updater.CheckCommand}" Content="Check" ToolTip="Fetch the branch and compare with the running build" />
                         <Button MinWidth="110" Margin="0,0,8,0" Command="{Binding Updater.UpdateCommand}" Content="Update" ToolTip="Sync the branch, build, and stage the result for N.I.N.A.'s next start" />

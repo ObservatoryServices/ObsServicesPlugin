@@ -378,3 +378,72 @@ same sequencer API on 3.2 and 3.3.
   `NotSupportedException` → the task is skipped with the reason.
 - Still immutable at the top level (no stray drops beside the slots); the slots themselves accept drops as ordinary
   containers. Phase 3 (command slots, cancel/ack, `runner` already there) after the first night.
+
+Follow-up (2026-11-28): on the rig the dropped instruction showed two "Before target" containers, one inside the
+block and one beside it, colour-coded. Two causes, both fixed: (1) the slots were serialised twice, as the base
+class's `Items` and as `[JsonProperty]` slot properties, so any JSON round trip (save/load, undo, duplicate) produced
+two of each; now the slots live only in `Items` and are recognised by position on load (`OnDeserialized`), with fixed
+names. (2) The instruction had no DataTemplate of its own, so N.I.N.A. fell back to the generic container template,
+which in the 3.3 tree view renders children as tree nodes beside the block; `Options.xaml` now carries a
+`DataTemplate` for `RunNextObservation` (a `SequenceBlockView` whose content lists `Items` inline with
+`SequenceContainerView`, so the slots keep their drop zones, conditions and triggers) and a `_Mini` template keyed
+`ObsServicesPlugin.Sequencer.RunNextObservation_Mini`.
+
+Follow-up (2026-11-28): camera telemetry showed no exposure length/countdown in sequencer mode because `NinaCamera.Read`
+only knew about exposures it started itself. It now reads N.I.N.A.'s `CameraInfo.IsExposing`/`ExposureEndTime` for
+any exposure (the remaining time is exact; the length is what the block announced through `ExpectExposure(seconds)`
+before each Take Exposure, else inferred from the end time when the exposure was first seen). `Plugin.Devices` exposes
+the wrappers for that.
+
+Follow-up (2026-11-28): N.I.N.A. crashed when a request was changed while its task ran (the service cancels the
+running task). Hardened the cancel path: `SiteAgent.CancelHandle` fires a task's cancellation on a pool thread with
+exceptions caught (callbacks such as abort-exposure ran on the socket thread inside `Cancel()`, and a throwing or
+slow one could take the session down); `RunNextObservation` no longer links the task token straight into N.I.N.A.'s
+instructions but relays the cancel to the UI dispatcher, where N.I.N.A.'s own Stop cancels from, with exceptions
+caught. Crash cause still to be confirmed from the N.I.N.A. log ("Unhandled exception" stack).
+
+Log reading (2026-11-28, ~/Documents/Logs): every N.I.N.A. log ends with the orderly shutdown lines except
+`20261128-174306`, which stops at 17:46:32.158 ("image … received by the service") with no shutdown and no managed
+exception: a hard process death, 12 s into a 30 s Take Exposure run by the block, consistent with the service
+cancelling the running task and the cancel callbacks (N.I.N.A.'s abort-exposure → QSI ASCOM/COM driver) running on
+the agent's socket thread. The two cancel-path fixes above address exactly that path. The agent now logs every
+task_assign, task_cancel (noting "while running") and plan it receives, so the next incident shows what the service
+sent in the seconds before.
+
+## Logs to the service (protocol v8, 2026-11-28)
+
+The service grew a log channel (`telescope_protocol::logs`, `telescope-server/src/logs.rs`): `POST /agent/{site}/logs`
+with the agent token, NDJSON (gzip) of `{"meta":{run,levels}}` then `LogLine{t,seq,level,source,msg,task?,entity?,fields?}`,
+answered by `LogAck{run,ack,stored,floor?,floor_until?,retry_after_s?}`; `logs` capability in `hello`; `log_level
+{source,level,until}` down the socket to raise a source for up to an hour; a daily byte budget per site after which
+only warn+ is kept; segments per ten minutes, 90 days, debug/trace thinned after 7. Plugin side, done:
+
+- `Protocol/Logs.cs`: the types, `Logs.Capability`, `CleanSource`, `Covers`; `log_level` in the Down converter;
+  `ProtocolJson.Version` 8.
+- `Logging/LogSpool.cs`: one `<run>.log` per process, lines numbered from 1, buffered 250 ms (warnings flush at once);
+  per-prefix send floors (`SetLevel`), boosts (`Boost`, capped at an hour), the service floor; `Streams()` lists
+  earlier runs, the `-crash` detail stream of any run without an `.ended` marker (its last `CrashDetail` 15 min under
+  the floor, renumbered), then this run; `Next()` reads a bounded batch from a cursor persisted in `<run>.ack`
+  (seq + byte offset), filtering by the floor of now; `Taken()` advances and deletes finished streams; pruning by
+  `Keep` 14 d and `MaxBytes` 200 MB on the first look and hourly.
+- `Logging/LogShipper.cs`: posts every `Interval` 5 s or at `BatchTrigger` 512 KB, `BatchRawBytes` 2 MiB per batch;
+  honours `floor`/`floor_until`, `retry_after_s`, 429/503 Retry-After, halves the batch on 413, backs off 2 s → 5 min on
+  errors, sits out 5 min on 401/403; status (`Sent`, `LastAckAt`, `LastError`).
+- `SiteAgent.Logs` (a spool) → `hello` lists `logs`, a shipper runs for the agent's life on its own `HttpClient`,
+  `log_level` → `Logs.Boost` + `OnLogLevelAsync` hook; the base `Log` writes to the spool as `plugin.agent`;
+  `CurrentTaskId` for attribution.
+- N.I.N.A.: `NinaLogSink` wraps `Log.Logger` (N.I.N.A.'s own sinks still get every event at the user's level; a copy
+  at debug, trace only during a boost, goes to the spool), files `[ObsServices]` lines under `plugin.*` by how they
+  start and N.I.N.A.'s under `nina.*` by the source file, stamps the running task and `fields.at` (file.member).
+  `Plugin` opens the spool in `Initialize`, attaches it on connect, closes it with `MarkEnded` in `Teardown`; settings
+  `ShipLogs` (on), `ShipNinaLog` (on), `LogLevelSent` (info), `LogDirectory`; a Logs section on the options page with
+  a status line.
+- Tests: `LogSpoolTests` (floors, boosts, service floor, bounded batches, restart + crash detail, pruning),
+  `LogShippingTests` against the real server (lines land and filter by source, `hist.levels` shows the declared
+  level, a `log_level` ask from the API is honoured, a site whose agent lacks the capability gets 409),
+  `ProtocolTests.LogLinesAndTheVerbosityMessageAreV8`, `NinaLogSinkTests` (source filing; Windows-only to run).
+
+Open: the detail stream after a crash is chosen by the floor of now, not the floor at the time (a line sent under a
+boost back then is sent twice; harmless). Nothing is sent while the agent is disconnected even though the HTTP
+path would work: the shipper lives in `RunAsync`, which is the plugin's "connected" switch.
+

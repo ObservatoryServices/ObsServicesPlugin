@@ -39,7 +39,7 @@ public class ProtocolTests {
         var root = doc.RootElement;
 
         Assert.That(root.GetProperty("type").GetString(), Is.EqualTo("hello"));
-        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(7));
+        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(8));
         Assert.That(root.GetProperty("entities")[0].GetProperty("kind").GetString(), Is.EqualTo("device"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("type").GetString(), Is.EqualTo("number"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("unit").GetString(), Is.EqualTo("C"));
@@ -176,7 +176,7 @@ public class ProtocolTests {
 
         var minimal = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"x","ra_deg":0,"dec_deg":0},"program":{"id":"p","format":"python.script"}}""");
         Assert.That((minimal.Task.Program!.Revision, minimal.Task.Program.Sha256, minimal.Task.Program.Body), Is.EqualTo((0L, "", (string?)null)));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(7));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(8));
     }
 
     [Test]
@@ -203,7 +203,7 @@ public class ProtocolTests {
         Assert.That(Images.IsHash(new string('A', 64)), Is.False, "lowercase only");
         Assert.That(ImageKindExtensions.ParseImageKind("DARKFLAT"), Is.EqualTo(ImageKind.Dark));
         Assert.That(ImageKindExtensions.ParseImageKind("SNAPSHOT"), Is.EqualTo(ImageKind.Other));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(7));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(8));
     }
 
     [Test]
@@ -253,6 +253,28 @@ public class ProtocolTests {
         Assert.That(Channels.SiteEntityId("oakland"), Is.EqualTo("077a09d4-4235-5f8d-b22c-d1fab8d6d136"));
         Assert.That(Channels.AgentEntityId("oakland"), Is.EqualTo("3601a47d-ef2c-5793-8be0-53035257c6fe"));
         Assert.That(Channels.DeviceEntityId("oakland", "weather"), Is.EqualTo("5e54b3b1-f289-5b0a-88a0-77985a3d924f"));
+    }
+
+    [Test]
+    public void LogLinesAndTheVerbosityMessageAreV8() {
+        var line = new LogLine { T = 5.5, Seq = 3, Source = "plugin.camera", Msg = "exposing" };
+        Assert.That(JsonSerializer.Serialize(line, ProtocolJson.Options), Is.EqualTo("{\"t\":5.5,\"seq\":3,\"level\":\"info\",\"source\":\"plugin.camera\",\"msg\":\"exposing\"}"), "level defaults to info; task, entity and fields are left out when absent");
+        var back = JsonSerializer.Deserialize<LogLine>("{\"t\":5.5,\"seq\":3,\"source\":\"nina\",\"msg\":\"m\",\"task\":\"t1\",\"fields\":{\"n\":2}}", ProtocolJson.Options)!;
+        Assert.That((back.Level, back.Task, back.Fields!["n"]!.ToString()), Is.EqualTo((LogLevel.Info, "t1", "2")));
+        Assert.That(LogLevel.Trace < LogLevel.Debug && LogLevel.Warn < LogLevel.Error);
+
+        var ack = JsonSerializer.Deserialize<LogAck>("{\"run\":\"r1\",\"ack\":9,\"stored\":4,\"floor\":\"warn\",\"floor_until\":99.5}", ProtocolJson.Options)!;
+        Assert.That((ack.Ack, ack.Stored, ack.Floor, ack.FloorUntil, ack.RetryAfterS), Is.EqualTo((9L, 4, (LogLevel?)LogLevel.Warn, (double?)99.5, (double?)null)));
+
+        var down = (LogLevelRequest)ProtocolJson.DecodeDown("{\"type\":\"log_level\",\"source\":\"plugin\",\"level\":\"trace\",\"until\":99.0}");
+        Assert.That((down.Source, down.Level, down.Until), Is.EqualTo(("plugin", LogLevel.Trace, 99.0)));
+        Assert.That(ProtocolJson.Encode(down), Is.EqualTo("{\"type\":\"log_level\",\"source\":\"plugin\",\"level\":\"trace\",\"until\":99}"));
+
+        Assert.That(Logs.CleanSource("  Plugin.Camera!"), Is.EqualTo("plugin.camera-"));
+        Assert.That(Logs.Covers("plugin", "plugin.camera"), Is.True);
+        Assert.That(Logs.Covers("plugin", "plugins"), Is.False);
+        Assert.That(Logs.Capability, Is.EqualTo("logs"));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(8));
     }
 
     [Test]

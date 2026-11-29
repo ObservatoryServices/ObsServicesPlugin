@@ -135,6 +135,27 @@ carry `have`, the exposures the service already holds: only the others are taken
 completes at once without moving anything. Sharing is off by default and independent of telemetry-only mode: frames only ever
 leave the machine, so the mode does not gate them.
 
+## Logs (protocol v8)
+
+With *Ship logs* ticked (the default), the plugin's log lines go to the service, where they sit on one timeline
+with the site's events and frames and can be read back per night, source, level, task and text in the website.
+They never travel on the agent socket: a **log spool** (default `%LOCALAPPDATA%\NINA\ObsServices\logs`, one
+newline-delimited JSON file per run of N.I.N.A.) takes every line first, and a shipper posts gzip batches to
+`POST /agent/{site}/logs` on a connection of its own every 5 s or whenever half a megabyte waits, dropping what the
+service acknowledges by line number and sending the rest again after any failure. Lines wait through outages;
+old runs are deleted once shipped, after 14 days, or when the spool passes 200 MB. The plugin wraps N.I.N.A.'s own
+logger, so *N.I.N.A.'s log too* copies everything N.I.N.A. writes (filed as `nina.sequencer`, `nina.camera`,
+`nina.mount` and so on by the file that wrote it; the plugin's lines as `plugin.socket`, `plugin.frames`,
+`plugin.tasks`, …), while N.I.N.A.'s own file keeps the level the user set. Lines carry the task that was running
+when they were written, and the service stamps them with its request, block and pass. *Level sent* (default info)
+is the floor for what leaves unasked; everything down to debug is captured on disk regardless, so when the website
+asks for more (`log_level`: a source or prefix, a level, up to an hour) the plugin answers from then on without
+touching N.I.N.A.'s settings, capturing trace only while asked. A run that did not end cleanly is recognised at the
+next start, and its last quarter hour is sent in full detail as a stream of its own, so the minutes before a crash
+can be read at debug level. The service keeps a daily budget per site; past it, it asks for warnings and errors
+only until midnight UTC, and the plugin complies. The options page shows what was sent, what waits, and any
+request in force.
+
 ## Updating from a branch
 
 The options page has an **Update from branch** panel. *Check* fetches the chosen branch (default `dev`; `nina-3.2` on

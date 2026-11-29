@@ -26,6 +26,8 @@ public sealed class NinaCamera : ICameraDevice {
     private DateTime exposureEnd;
     private double exposureSeconds;
     private bool exposing;
+    private DateTime? externalStart;
+    private double? expectedSeconds;
 
     public NinaCamera(ICameraMediator camera, IImagingMediator imaging, IImageSaveMediator imageSave, IProfileService profiles) {
         this.camera = camera;
@@ -45,11 +47,36 @@ public sealed class NinaCamera : ICameraDevice {
             var activity = info.CameraState switch {
                 CameraStates.Exposing or CameraStates.Waiting => CameraActivity.Exposing,
                 CameraStates.Reading or CameraStates.Download => CameraActivity.ReadingOut,
-                _ => exposing ? CameraActivity.Exposing : CameraActivity.Idle,
+                _ => exposing || info.IsExposing ? CameraActivity.Exposing : CameraActivity.Idle,
             };
-            var remaining = exposing ? Math.Max(0, (exposureEnd - DateTime.UtcNow).TotalSeconds) : 0;
             double? temperature = double.IsNaN(info.Temperature) ? null : info.Temperature;
-            return new CameraReading(true, activity, temperature, exposing ? exposureSeconds : 0, remaining);
+
+            if (exposing) {
+                // an exposure this wrapper started (agent mode): its own timing
+                return new CameraReading(true, activity, temperature, exposureSeconds, Math.Max(0, (exposureEnd - DateTime.UtcNow).TotalSeconds));
+            }
+
+            if (info.IsExposing) {
+                // an exposure N.I.N.A.'s own instruction started (sequencer mode, or the user): N.I.N.A. publishes when it
+                // ends; the length is what the block announced, else what the end time implied when the exposure was first seen
+                var now = DateTime.Now;
+                externalStart ??= now;
+                var remaining = Math.Max(0, (info.ExposureEndTime - now).TotalSeconds);
+                var length = expectedSeconds ?? Math.Max(remaining, (info.ExposureEndTime - externalStart.Value).TotalSeconds);
+                return new CameraReading(true, CameraActivity.Exposing, temperature, length, remaining);
+            }
+
+            externalStart = null;
+            expectedSeconds = null;
+            return new CameraReading(true, activity, temperature, 0, 0);
+        }
+    }
+
+    /// <summary>An exposure of this length is about to be taken by N.I.N.A.'s own instruction (the sequencer block says so), so the telemetry can report its full length while it runs.</summary>
+    public void ExpectExposure(double seconds) {
+        lock (gate) {
+            expectedSeconds = seconds > 0 ? seconds : null;
+            externalStart = null;
         }
     }
 

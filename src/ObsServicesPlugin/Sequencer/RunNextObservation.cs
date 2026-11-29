@@ -88,26 +88,17 @@ public class RunNextObservation : SequentialContainer, IImmutableContainer, IVal
         }
     }
 
+    // The slots are saved once, as the container's own Items (the base class serialises those); on load they are
+    // recognised again by position. Saving them a second time as properties produced two of each on every reload.
+
     /// <summary>The user's steps after the slew and before the exposures: centering, autofocus, start guiding. Run as copies inside the task's own container, so they see its target.</summary>
-    [JsonProperty]
-    public SequentialContainer BeforeTarget {
-        get => beforeTarget;
-        set => beforeTarget = value ?? Slot(BeforeTargetName);
-    }
+    public SequentialContainer BeforeTarget => beforeTarget;
 
     /// <summary>The user's steps after the last exposure.</summary>
-    [JsonProperty]
-    public SequentialContainer AfterTarget {
-        get => afterTarget;
-        set => afterTarget = value ?? Slot(AfterTargetName);
-    }
+    public SequentialContainer AfterTarget => afterTarget;
 
     /// <summary>The user's steps when the wait ended with no task: park and warm after a long idle, or nothing.</summary>
-    [JsonProperty]
-    public SequentialContainer WhenIdle {
-        get => whenIdle;
-        set => whenIdle = value ?? Slot(WhenIdleName);
-    }
+    public SequentialContainer WhenIdle => whenIdle;
 
     /// <summary>Set after a run: what the last run did, for the sequencer UI.</summary>
     public string LastOutcome { get; private set; } = string.Empty;
@@ -120,12 +111,21 @@ public class RunNextObservation : SequentialContainer, IImmutableContainer, IVal
     }
 
     [OnDeserialized]
-    public void OnDeserialized(StreamingContext context) => ShowSlots();
+    public void OnDeserialized(StreamingContext context) {
+        // the saved Items are the three slots in order (anything else is a leftover and is dropped)
+        var saved = Items.OfType<SequentialContainer>().Take(3).ToList();
+        Items.Clear();
+        beforeTarget = saved.Count > 0 ? saved[0] : Slot(BeforeTargetName);
+        afterTarget = saved.Count > 1 ? saved[1] : Slot(AfterTargetName);
+        whenIdle = saved.Count > 2 ? saved[2] : Slot(WhenIdleName);
+        ShowSlots();
+    }
 
-    /// <summary>The slots are the instruction's visible children; the per-task container joins them while it runs.</summary>
+    /// <summary>The slots are the instruction's visible children, in a fixed order with fixed names; the per-task container joins them while it runs.</summary>
     private void ShowSlots() {
-        foreach (var slot in new[] { beforeTarget, afterTarget, whenIdle }) {
-            slot.Name ??= BeforeTargetName;
+        foreach (var (slot, name) in new[] { (beforeTarget, BeforeTargetName), (afterTarget, AfterTargetName), (whenIdle, WhenIdleName) }) {
+            slot.Name = name;
+            slot.Icon ??= SlotIcon();
 
             if (!Items.Contains(slot)) {
                 Add(slot);
@@ -142,9 +142,9 @@ public class RunNextObservation : SequentialContainer, IImmutableContainer, IVal
             WaitSeconds = WaitSeconds,
         };
         clone.Items.Clear();
-        clone.BeforeTarget = CloneSlot(beforeTarget, BeforeTargetName);
-        clone.AfterTarget = CloneSlot(afterTarget, AfterTargetName);
-        clone.WhenIdle = CloneSlot(whenIdle, WhenIdleName);
+        clone.beforeTarget = CloneSlot(beforeTarget, BeforeTargetName);
+        clone.afterTarget = CloneSlot(afterTarget, AfterTargetName);
+        clone.whenIdle = CloneSlot(whenIdle, WhenIdleName);
         clone.ShowSlots();
         return clone;
     }
@@ -352,6 +352,7 @@ public class RunNextObservation : SequentialContainer, IImmutableContainer, IVal
                 var slot = exposure;
                 container.Add(new SlotMarker($"slot {slot.Index}", _ => {
                     plugin.Slots.Mark(plan.TaskId, slot.Index, plan.Attempt);
+                    (plugin.Devices.Camera as NinaCamera)?.ExpectExposure(slot.Seconds); // so the camera telemetry shows the length and countdown
                     return handle.ProgressAsync(doneSeconds / totalSeconds, $"exposing {slot.Filter ?? "current filter"} {slot.Seconds:0.#}s ({slot.Index + 1}/{plan.TotalFrames})");
                 }));
                 var te = factory!.GetItem<TakeExposure>();
@@ -376,11 +377,30 @@ public class RunNextObservation : SequentialContainer, IImmutableContainer, IVal
             return 0;
         });
 
-        // the task's cancel from the service stops the N.I.N.A. instructions too
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, handle.Cancelled);
+        // the task's cancel from the service stops the N.I.N.A. instructions too. N.I.N.A. cancels its own sequences
+        // from the UI thread (the Stop button), and what its instructions register on the token (abort exposure, driver
+        // calls) expects that, so the service's cancel is marshalled there rather than linked straight through
+        using var ninaCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var relay = handle.Cancelled.Register(() => {
+            var dispatcher = Application.Current?.Dispatcher;
+
+            void Cancel() {
+                try {
+                    ninaCts.Cancel();
+                } catch (Exception e) {
+                    Logger.Error($"[ObsServices] cancelling the task's N.I.N.A. steps failed: {e.GetBaseException().Message}", e);
+                }
+            }
+
+            if (dispatcher == null || dispatcher.CheckAccess()) {
+                Cancel();
+            } else {
+                dispatcher.BeginInvoke(Cancel);
+            }
+        });
 
         try {
-            await dso.Run(progress, linked.Token);
+            await dso.Run(progress, ninaCts.Token);
         } finally {
             await OnUiThreadAsync(() => { Remove(dso); return 0; });
         }

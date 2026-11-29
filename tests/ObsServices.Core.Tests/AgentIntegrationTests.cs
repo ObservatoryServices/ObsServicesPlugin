@@ -71,6 +71,8 @@ internal sealed class TestAgent : ObservatoryAgent {
     }
 
     protected override void Log(Level level, string message, Exception? exception = null) {
+        base.Log(level, message, exception);
+
         lock (Logged) {
             Logged.Add($"{level}: {message}");
         }

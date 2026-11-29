@@ -14,6 +14,7 @@ using NINA.WPF.Base.Interfaces.Mediator;
 using ObsServices.Core.Agent;
 using ObsServices.Core.Devices;
 using ObsServices.Core.Imaging;
+using ObsServices.Core.Logging;
 using ObsServices.Core.Protocol;
 using ObsServices.Core.Update;
 using ObsServicesPlugin.Nina;
@@ -35,6 +36,9 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     private readonly object gate = new();
     private NinaSiteAgent? agent;
     private FrameSpool? spool;
+    private LogSpool? logs;
+    private NinaLogSink? logSink;
+    private Timer? logStatusTimer;
     private ObservatoryAgentOptions? agentOptions;
     private Task? runner;
     private CancellationTokenSource? runCts;
@@ -80,6 +84,9 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
 
     /// <summary>The one plugin instance in this N.I.N.A., for sequencer instructions (MEF gives them no way to find it).</summary>
     public static Plugin? Current { get; private set; }
+
+    /// <summary>The device wrappers the agent drives; the sequencer block tells the camera about exposures N.I.N.A. takes for it.</summary>
+    public IDeviceSet Devices => devices;
 
     /// <summary>The running agent, or null while disconnected.</summary>
     public NinaSiteAgent? Agent {
@@ -381,6 +388,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     // ---- lifecycle ---------------------------------------------------------------------------------
 
     public override Task Initialize() {
+        OpenLogs();
         Logger.Info($"[ObsServices] plugin {AgentVersion} loaded from {Updater.PluginDirectory}");
 
         try {
@@ -401,6 +409,137 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         profiles.ProfileChanged -= OnProfileChanged;
         frameSource?.Dispose();
         await DisconnectAsync();
+        CloseLogs();
+    }
+
+    // ---- logs --------------------------------------------------------------------------------------
+
+    /// <summary>The log folder in use: the setting, or N.I.N.A.'s local app data.</summary>
+    public static string ResolveLogDirectory(string setting) =>
+        string.IsNullOrWhiteSpace(setting) ? Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "logs") : Environment.ExpandEnvironmentVariables(setting);
+
+    /// <summary>The setting as a level; anything unreadable is info.</summary>
+    public static LogLevel ParseLogLevel(string setting) => setting?.Trim().ToLowerInvariant() switch {
+        "trace" => LogLevel.Trace,
+        "debug" => LogLevel.Debug,
+        "warn" or "warning" => LogLevel.Warn,
+        "error" => LogLevel.Error,
+        _ => LogLevel.Info,
+    };
+
+    public IReadOnlyList<string> LogLevelChoices { get; } = new[] { "trace", "debug", "info", "warn", "error" };
+
+    private void OpenLogs() {
+        lock (gate) {
+            if (!Settings.ShipLogs || logs != null) {
+                return;
+            }
+
+            try {
+                var s = new LogSpool(ResolveLogDirectory(Settings.LogDirectory));
+                ApplyLogLevel(s);
+                logSink = NinaLogSink.Install(s, () => agent?.CurrentTaskId, () => Settings.ShipNinaLog);
+                logs = s;
+                logStatusTimer = new Timer(_ => Raise(nameof(LogStatus)), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+            } catch (Exception e) {
+                Logger.Warning($"[ObsServices] cannot open the log spool; logs are not shipped: {e.Message}");
+            }
+        }
+    }
+
+    private void CloseLogs() {
+        lock (gate) {
+            logStatusTimer?.Dispose();
+            logStatusTimer = null;
+            logSink?.Dispose();
+            logSink = null;
+            logs?.MarkEnded();
+            logs?.Dispose();
+            logs = null;
+        }
+    }
+
+    private void ApplyLogLevel(LogSpool s) {
+        var level = ParseLogLevel(Settings.LogLevelSent);
+        s.DefaultLevel = level;
+        s.SetLevel("nina", level);
+        s.SetLevel("plugin", level);
+    }
+
+    public bool ShipLogs {
+        get => Settings.ShipLogs;
+        set {
+            Settings.ShipLogs = value;
+
+            if (value) {
+                OpenLogs();
+            } else if (!IsConnected) {
+                CloseLogs();
+            }
+
+            Raise();
+            Raise(nameof(LogStatus));
+        }
+    }
+
+    public bool ShipNinaLog {
+        get => Settings.ShipNinaLog;
+        set { Settings.ShipNinaLog = value; Raise(); }
+    }
+
+    public string LogLevelSent {
+        get => Settings.LogLevelSent;
+        set {
+            Settings.LogLevelSent = value;
+
+            lock (gate) {
+                if (logs != null) {
+                    ApplyLogLevel(logs);
+                    logSink?.Refresh();
+                }
+            }
+
+            Raise();
+            Raise(nameof(LogStatus));
+        }
+    }
+
+    public string LogDirectory {
+        get => Settings.LogDirectory;
+        set { Settings.LogDirectory = value; Raise(); }
+    }
+
+    /// <summary>What the log spool and shipper are doing, for the options page.</summary>
+    public string LogStatus {
+        get {
+            LogSpool? s;
+            LogShipper? shipper;
+
+            lock (gate) {
+                s = logs;
+                shipper = agent?.LogShipper;
+            }
+
+            if (s == null) {
+                return Settings.ShipLogs ? "The log spool is not open; see N.I.N.A.'s log." : "Logs stay on this machine.";
+            }
+
+            var now = Timestamp.Now();
+            var waiting = s.PendingBytes < 1024 ? $"{s.PendingBytes} B" : $"{s.PendingBytes / 1024.0:0} KB";
+            var text = shipper == null
+                ? $"{waiting} waiting for a connection"
+                : $"{shipper.Sent} line(s) sent this session, {waiting} waiting" + (shipper.LastError != null ? $"; {shipper.LastError}" : shipper.LastAckAt > 0 ? $"; last acknowledged {now - shipper.LastAckAt:0} s ago" : string.Empty);
+
+            if (s.ServiceFloor is { } floor && s.ServiceFloorUntil > now) {
+                text += $"; the service keeps only {floor.ToString().ToLowerInvariant()} and above until its daily budget resets";
+            }
+
+            foreach (var (source, level, until) in s.Boosts) {
+                text += $"; `{source}` sent down to {level.ToString().ToLowerInvariant()} for another {(until - now) / 60:0} min";
+            }
+
+            return text + $". Run {s.Run}, folder {s.Directory}.";
+        }
     }
 
     public Task ConnectAsync() {
@@ -441,6 +580,15 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
                 Raise(nameof(SpoolStatus));
             };
             a.Logged += (level, message) => LastMessage = $"{level}: {message}";
+
+            if (logs != null) {
+                ApplyLogLevel(logs);
+                a.Logs = logs;
+                a.LogLevelAsked += _ => {
+                    logSink?.Refresh();
+                    Raise(nameof(LogStatus));
+                };
+            }
 
             if (frameSource != null && Settings.ShareFrames) {
                 try {
@@ -514,6 +662,12 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         Status = "Disconnected";
         RaiseConnectionChanged();
         Raise(nameof(SpoolStatus));
+
+        if (!Settings.ShipLogs) {
+            CloseLogs();
+        }
+
+        Raise(nameof(LogStatus));
     }
 
     private async Task RunAgentAsync(NinaSiteAgent a, CancellationToken ct) {
@@ -554,7 +708,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         Settings = new Settings(profiles, Guid.Parse(Identifier));
         Raise(nameof(Settings));
 
-        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(StateIntervalSeconds), nameof(RoofOpenJointValue), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect) }) {
+        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(StateIntervalSeconds), nameof(RoofOpenJointValue), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect), nameof(ShipLogs), nameof(ShipNinaLog), nameof(LogLevelSent), nameof(LogDirectory), nameof(LogStatus) }) {
             Raise(name);
         }
 
