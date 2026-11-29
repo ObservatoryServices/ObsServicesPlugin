@@ -151,6 +151,32 @@ public sealed class Settings {
         set => options.SetValueBoolean(nameof(DeleteOnRelease), value);
     }
 
+    // ---- logs --------------------------------------------------------------------------------------
+
+    /// <summary>Send the plugin's log lines to the service (protocol v8). On by default: they are what a fault is read from.</summary>
+    public bool ShipLogs {
+        get => options.GetValueBoolean(nameof(ShipLogs), true);
+        set => options.SetValueBoolean(nameof(ShipLogs), value);
+    }
+
+    /// <summary>N.I.N.A.'s own log lines too, not only the plugin's.</summary>
+    public bool ShipNinaLog {
+        get => options.GetValueBoolean(nameof(ShipNinaLog), true);
+        set => options.SetValueBoolean(nameof(ShipNinaLog), value);
+    }
+
+    /// <summary>The lowest level sent unasked: <c>trace</c>, <c>debug</c>, <c>info</c>, <c>warn</c> or <c>error</c>.</summary>
+    public string LogLevelSent {
+        get => options.GetValueString(nameof(LogLevelSent), "info");
+        set => options.SetValueString(nameof(LogLevelSent), string.IsNullOrWhiteSpace(value) ? "info" : value.Trim().ToLowerInvariant());
+    }
+
+    /// <summary>Where lines wait for the service. Empty = <c>%LOCALAPPDATA%\NINA\ObsServices\logs</c>.</summary>
+    public string LogDirectory {
+        get => options.GetValueString(nameof(LogDirectory), string.Empty);
+        set => options.SetValueString(nameof(LogDirectory), (value ?? string.Empty).Trim());
+    }
+
     // ---- updates -----------------------------------------------------------------------------------
 
     public const string DefaultRepositoryUrl = "https://github.com/pgriffin17/ObsServicesPlugin.git";

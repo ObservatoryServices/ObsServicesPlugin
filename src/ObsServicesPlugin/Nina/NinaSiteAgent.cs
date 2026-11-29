@@ -19,6 +19,14 @@ public sealed class NinaSiteAgent : ObservatoryAgent {
     /// <summary>Raised when the service flips telemetry-only through the sequencer entity, so the setting can follow.</summary>
     public event Action<bool>? TelemetryOnlyChanged;
 
+    /// <summary>Raised after the service asked for more (or less) of a log source; the spool is already told.</summary>
+    public event Action<LogLevelRequest>? LogLevelAsked;
+
+    protected override Task OnLogLevelAsync(LogLevelRequest request, CancellationToken cancellationToken) {
+        LogLevelAsked?.Invoke(request);
+        return Task.CompletedTask;
+    }
+
     protected override async Task<SetReply> OnSetAsync(string requestId, string entity, IReadOnlyDictionary<string, Value> values, CancellationToken cancellationToken) {
         var before = TelemetryOnly;
         var reply = await base.OnSetAsync(requestId, entity, values, cancellationToken);

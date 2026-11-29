@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using ObsServices.Core.Imaging;
+using ObsServices.Core.Logging;
 using ObsServices.Core.Protocol;
 
 namespace ObsServices.Core.Agent;
@@ -45,6 +46,7 @@ public abstract class SiteAgent {
     private readonly List<Task> grants = new(); // uploads in flight
     private ClientWebSocket? socket;
     private HttpClient? uploadHttp;
+    private HttpClient? logHttp;
 
     protected SiteAgent(string baseUrl, string siteId, string token) {
         BaseUrl = baseUrl.TrimEnd('/');
@@ -171,6 +173,17 @@ public abstract class SiteAgent {
     /// inventory after every reconnect; <c>hello</c> then declares <c>images:spool</c>. Null: no images.
     /// </summary>
     public FrameSpool? Spool { get; set; }
+
+    /// <summary>
+    /// Where this agent's log lines wait for the service (protocol v8). Attach one before <see cref="RunAsync"/>:
+    /// <c>hello</c> then declares <c>logs</c>, a <see cref="LogShipper"/> posts the spool's batches for as long as the
+    /// agent runs, and <c>log_level</c> requests from the service raise what a source sends. The host feeds the spool
+    /// (<see cref="LogSpool.Write"/>); the base <see cref="Log"/> does too when nothing overrides it. Null: no logs.
+    /// </summary>
+    public LogSpool? Logs { get; set; }
+
+    /// <summary>The shipper posting <see cref="Logs"/>, while <see cref="RunAsync"/> runs; for status.</summary>
+    public LogShipper? LogShipper { get; private set; }
 
     /// <summary>How many times an upload is retried through network trouble (5xx, resets, timeouts).</summary>
     public int UploadAttempts { get; set; } = 5;
@@ -312,9 +325,13 @@ public abstract class SiteAgent {
     /// </summary>
     protected virtual Task OnImageReleasedAsync(IReadOnlyList<SpoolEntry> entries) => Task.CompletedTask;
 
-    /// <summary>Diagnostics. Hosts forward these to their own log.</summary>
+    /// <summary>Diagnostics. Hosts forward these to their own log; the default writes them to <see cref="Logs"/> when attached.</summary>
     protected virtual void Log(Level level, string message, Exception? exception = null) {
+        Logs?.Write(level switch { Level.Error => LogLevel.Error, Level.Warn => LogLevel.Warn, _ => LogLevel.Info }, "plugin.agent", exception == null ? message : $"{message}: {exception.Message}", CurrentTaskId);
     }
+
+    /// <summary>The service asked for more (or less) of a log source until <paramref name="request"/>.Until (hook). The spool is already told; the default does nothing more.</summary>
+    protected virtual Task OnLogLevelAsync(LogLevelRequest request, CancellationToken cancellationToken) => Task.CompletedTask;
 
     // ---- lifecycle ------------------------------------------------------------------------------
 
@@ -327,6 +344,15 @@ public abstract class SiteAgent {
         // Sampling runs for the agent's whole life, not per session: during an outage the readings
         // go into the backlog and the site's history has no hole once the service is back.
         var publisher = PublishLoopAsync(ct);
+        Task? shipping = null;
+
+        if (Logs != null) {
+            // logs leave on their own connection, whatever the socket does; they are the one thing that must get out
+            // when the socket is the trouble
+            logHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            LogShipper = new LogShipper(Logs, logHttp, BaseUrl, SiteId, Token) { Log = (level, message) => Log(level == LogLevel.Error ? Level.Error : Level.Warn, message) };
+            shipping = LogShipper.RunAsync(ct);
+        }
 
         while (!ct.IsCancellationRequested) {
             using var ws = new ClientWebSocket();
@@ -398,6 +424,17 @@ public abstract class SiteAgent {
 
         uploadHttp?.Dispose();
         uploadHttp = null;
+
+        if (shipping != null) {
+            try {
+                await shipping.ConfigureAwait(false);
+            } catch (OperationCanceledException) {
+            }
+
+            LogShipper = null;
+            logHttp?.Dispose();
+            logHttp = null;
+        }
     }
 
     /// <summary>Ask <see cref="RunAsync"/> to return. Running tasks see their <see cref="TaskHandle.Cancelled"/> fire.</summary>
@@ -455,6 +492,10 @@ public abstract class SiteAgent {
 
         if (Spool != null && !capabilities.Contains(Images.Capability)) {
             capabilities.Add(Images.Capability);
+        }
+
+        if (Logs != null && !capabilities.Contains(Protocol.Logs.Capability)) {
+            capabilities.Add(Protocol.Logs.Capability);
         }
 
         var hello = new Hello { Agent = Name, Version = Version, Protocol = ProtocolJson.Version, Capabilities = capabilities, Entities = Entities().ToList() };
@@ -810,14 +851,17 @@ public abstract class SiteAgent {
                 break;
 
             case TaskAssign assign:
+                Log(Level.Info, $"task {assign.Task.Id} assigned: {assign.Task.Name}{(assign.Task.Have.Count > 0 ? $", {assign.Task.Have.Count} frame(s) already held" : string.Empty)}");
                 StartTask(assign.Task);
                 break;
 
             case TaskCancel cancel:
+                Log(Level.Info, $"task {cancel.TaskId} cancelled by the service{(RunningTasks.Contains(cancel.TaskId) ? " while running" : string.Empty)}");
                 await CancelTaskAsync(cancel.TaskId, "cancelled").ConfigureAwait(false);
                 break;
 
             case Plan plan:
+                Log(Level.Info, $"plan: {plan.Order.Count} task(s) ordered by the service");
                 Reorder(plan.Order);
                 await OnPlanAsync(plan.Instrument, plan.Order, ct).ConfigureAwait(false);
                 break;
@@ -836,6 +880,13 @@ public abstract class SiteAgent {
 
             case ImageRelease release when Spool != null:
                 await HandleReleaseAsync(release).ConfigureAwait(false);
+                break;
+
+            case LogLevelRequest level:
+                var lasts = level.Until - (Now() + ServerTimeOffset);
+                Log(Level.Info, $"logs: the service asks for `{level.Source}` down to {level.Level.ToString().ToLowerInvariant()} for {Describe(TimeSpan.FromSeconds(Math.Max(0, lasts)))}");
+                Logs?.Boost(level.Source, level.Level, level.Until - ServerTimeOffset);
+                await OnLogLevelAsync(level, ct).ConfigureAwait(false);
                 break;
         }
     }
@@ -1070,7 +1121,7 @@ public abstract class SiteAgent {
         }
 
         if (handle != null && !queued) {
-            handle.Cancellation.Cancel();
+            CancelHandle(handle);
             return;
         }
 
@@ -1154,7 +1205,34 @@ public abstract class SiteAgent {
         }
 
         DropQueued("cancelled");
-        running?.Cancellation.Cancel();
+
+        if (running != null) {
+            CancelHandle(running);
+        }
+    }
+
+    /// <summary>
+    /// Fire a task's cancellation off the calling thread. Whatever is registered on the token runs inside Cancel():
+    /// a host's abort-exposure, which may talk to a camera driver that wants its own thread and may throw. Neither
+    /// a slow callback nor a failing one may take down the socket loop or the caller.
+    /// </summary>
+    private void CancelHandle(TaskHandle handle) {
+        _ = Task.Run(() => {
+            try {
+                handle.Cancellation.Cancel();
+            } catch (Exception e) {
+                Log(Level.Warn, $"task {handle.Task.Id}: a cancellation callback failed: {e.GetBaseException().Message}", e);
+            }
+        });
+    }
+
+    /// <summary>The task running right now, or null: what a log line written now is about.</summary>
+    public string? CurrentTaskId {
+        get {
+            lock (gate) {
+                return current?.Task.Id;
+            }
+        }
     }
 
     /// <summary>Ids of the tasks this agent is currently running: one at most.</summary>
@@ -1187,7 +1265,7 @@ public abstract class SiteAgent {
         }
 
         foreach (var (handle, _) in running) {
-            handle.Cancellation.Cancel();
+            CancelHandle(handle);
         }
 
         try {

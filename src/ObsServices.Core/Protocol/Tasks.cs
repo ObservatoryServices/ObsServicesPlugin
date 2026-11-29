@@ -15,6 +15,9 @@ public sealed class Target {
 
     public Body? Body { get; set; }
 
+    /// <summary>Camera rotation asked for, degrees east of north; null = whatever the rotator is at (v8).</summary>
+    public double? RotationDeg { get; set; }
+
     /// <summary>The capability an agent needs to take this target as given (<c>target:&lt;kind&gt;</c>), if it moves.</summary>
     [JsonIgnore]
     public string? Capability => Body == null ? null : Body.Capability(Body.Kind);
@@ -109,6 +112,15 @@ public sealed class Exposure {
     /// <summary>Stacked wheels: filter wheel entity id → filter name. Wheels not named are left where they are.</summary>
     public Dictionary<string, string> Filters { get; set; } = new();
 
+    /// <summary>Camera settings for these frames; null = the site's defaults (v8).</summary>
+    public int? Binning { get; set; }
+
+    public int? Gain { get; set; }
+
+    public int? Offset { get; set; }
+
+    public int? ReadoutMode { get; set; }
+
     /// <summary>The filter this exposure wants in <paramref name="wheelEntity"/>, or the label when no wheels are named.</summary>
     public string? FilterFor(string? wheelEntity) {
         if (Filters.Count == 0) {
@@ -183,6 +195,15 @@ public sealed class ObservationTask {
     public List<int> Have { get; set; } = new();
 
     public ProgramRef? Program { get; set; }
+
+    /// <summary>Whether to guide; null = the site's own policy (v8).</summary>
+    public bool? Guide { get; set; }
+
+    /// <summary>Dither after this many exposures; null = the site's own policy (v8).</summary>
+    public int? DitherEvery { get; set; }
+
+    /// <summary>Free parameters for the site's own observing logic to branch on, by name (v8). Never read by the agent itself.</summary>
+    public Dictionary<string, string>? Parameters { get; set; }
 
     /// <summary>The capability an agent needs to run this task, when it is a program.</summary>
     [JsonIgnore]
