@@ -66,7 +66,7 @@
     <!-- "If task parameter": a container like N.I.N.A.'s own, with the test in its header. -->
     <HierarchicalDataTemplate DataType="{x:Type seq:IfTaskParameter}" ItemsSource="{Binding Items}">
         <view:HierarchicalSequenceContainerView>
-            <view:HierarchicalSequenceContainerView.HeaderContent>
+            <view:HierarchicalSequenceContainerView.SequenceContainerContent>
                 <StackPanel Orientation="Horizontal">
                     <TextBlock VerticalAlignment="Center" Text="when" />
                     <TextBox Width="110" Margin="5,0,0,0" VerticalAlignment="Center" Text="{Binding Key, UpdateSourceTrigger=LostFocus}" ToolTip="The task parameter's name: guide, dither_every, rotation_deg, task, target, program, or a free parameter of the request" />
@@ -75,7 +75,7 @@
                     <CheckBox Margin="10,0,0,0" VerticalAlignment="Center" IsChecked="{Binding Invert}" ToolTip="On: run these steps when the parameter does NOT match" />
                     <TextBlock Margin="4,0,0,0" VerticalAlignment="Center" Opacity="0.8" Text="not" />
                 </StackPanel>
-            </view:HierarchicalSequenceContainerView.HeaderContent>
+            </view:HierarchicalSequenceContainerView.SequenceContainerContent>
         </view:HierarchicalSequenceContainerView>
     </HierarchicalDataTemplate>
 
