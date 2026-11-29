@@ -57,7 +57,8 @@ End
 
 The slots are named for the moment the plugin wants something from the rig. The plugin itself only
 changes filters and takes exposures; it never moves the mount. **Acquire target** runs when the
-task's target is not the one the rig holds, or the mount has drifted off it. Consecutive tasks on the
+task's target is not the one the rig holds, or the mount has drifted off it, "off" being the *Same
+target within* setting in the plugin options (1 arcminute by default). Consecutive tasks on the
 same target acquire once and keep guiding. **Release target** runs when the next task is somewhere
 else, or no task came within the wait. **Before** and **After exposures** run every task.
 

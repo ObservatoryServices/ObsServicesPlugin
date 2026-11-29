@@ -84,6 +84,15 @@ public sealed class Settings {
     }
 
     /// <summary>Joint value reported for the roof when open, millimetres (the twin's roof travel).</summary>
+    /// <summary>
+    /// A target this close (arcminutes, J2000) to the one the rig holds is the same target, and a mount tracking this
+    /// close to a task's target is on it: no slew in agent mode, no Acquire target in sequencer mode.
+    /// </summary>
+    public double SameTargetArcmin {
+        get => options.GetValueDouble(nameof(SameTargetArcmin), 1.0);
+        set => options.SetValueDouble(nameof(SameTargetArcmin), Math.Max(0, value));
+    }
+
     public double RoofOpenJointValue {
         get => options.GetValueDouble(nameof(RoofOpenJointValue), 2400);
         set => options.SetValueDouble(nameof(RoofOpenJointValue), value);

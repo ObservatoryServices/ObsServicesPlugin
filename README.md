@@ -83,8 +83,9 @@ Loop while connected to the service   [meridian flip, dither, autofocus triggers
 End:    park, warm, close roof                                         (yours)
 ```
 
-**Acquire target** runs only when needed: the task's target differs from the one held (more than 1′ away) or the mount
-no longer tracks within 1′ of it. Three tasks in a row on one target acquire once and keep guiding; a task on another
+**Acquire target** runs only when needed: the task's target differs from the one held or the mount no longer tracks
+within range of it, "range" being the *Same target within* setting (1′ by default; the same setting decides when the
+agent skips a slew in agent mode). Three tasks in a row on one target acquire once and keep guiding; a task on another
 target runs *Release target* first, then *Acquire target*. An empty wait releases the held target too, so the rig is
 not left guiding on nothing. Empty *Acquire target* and nothing ever moves the mount. A re-center on every task
 belongs in *Before exposures*. A freshly dropped instruction seeds Acquire with Slew to target (inheriting the
