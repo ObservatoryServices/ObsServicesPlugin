@@ -489,3 +489,10 @@ filter + exposure only. The held target is cleared by `ResetProgress` (sequence 
 Legacy files map "Before target" → Acquire and "After target" → Release. Park/roof/safe/stop from the service remain
 the phase-3 slots in the same style.
 
+Follow-up (2026-11-28, night): on the rig Acquire target still ran before every task at any threshold. Cause: the
+block cleared its held target in `ResetProgress`, and N.I.N.A.'s `SequentialStrategy` resets every item at the start
+of each loop iteration, so no task ever found a held target. The held target now survives resets and is dropped in
+`SequenceBlockInitialize`/`SequenceBlockTeardown` (once per run of the enclosing loop). `TaskPlan` carries
+`MountState`, `MountOffArcmin` and `SlewReason`, and the block logs "acquiring (…)" / "already on target (…)" with
+the reason and the threshold, so the next unexpected acquire explains itself in the log.
+
