@@ -67,8 +67,8 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
     private const string LegacyBeforeName = "Before target";
     private const string LegacyAfterName = "After target";
 
-    /// <summary>A target this close to the last one acquired is the same target.</summary>
-    public const double SameTargetArcmin = 1.0;
+    /// <summary>A target this close to the last one acquired is the same target: the plugin's "Same target within" setting, 1′ unless changed.</summary>
+    public static double SameTargetArcmin => Plugin.Current?.Settings.SameTargetArcmin ?? 1.0;
 
     private static readonly object activeGate = new();
     private static TaskContext? active;
