@@ -347,11 +347,18 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
 
     public override TimeSpan GetEstimatedDuration() => TimeSpan.FromSeconds(WaitSeconds);
 
-    /// <summary>A (re)started sequence holds no target: the first task acquires.</summary>
-    public override void ResetProgress() {
-        held = null;
-        RaisePropertyChanged(nameof(HeldTarget));
-        base.ResetProgress();
+    // The held target survives ResetProgress: N.I.N.A.'s loop strategy resets every item at the start of each
+    // iteration, and that is exactly when the next task on the same target must find it still held. It is dropped
+    // when the enclosing loop starts and when it ends (the user's end steps take the rig from there).
+
+    public override void SequenceBlockInitialize() {
+        SetHeld(null);
+        base.SequenceBlockInitialize();
+    }
+
+    public override void SequenceBlockTeardown() {
+        SetHeld(null);
+        base.SequenceBlockTeardown();
     }
 
     // ---- validation --------------------------------------------------------------------------------
@@ -474,8 +481,11 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
 
         // the same target as the task before (within SameTargetArcmin) stays acquired: no release, and no acquire as
         // long as the mount still tracks it; anything else is a new target
-        var sameTarget = held is { } h && Astro.SeparationDeg(h.RaDeg, h.DecDeg, plan.RaJ2000Deg, plan.DecJ2000Deg) * 60 <= SameTargetArcmin;
+        var heldOff = held is { } h ? Astro.SeparationDeg(h.RaDeg, h.DecDeg, plan.RaJ2000Deg, plan.DecJ2000Deg) * 60 : (double?)null;
+        var sameTarget = heldOff is { } o && o <= SameTargetArcmin;
         var acquire = !sameTarget || plan.NeedsSlew;
+        var why = held == null ? "no target held" : !sameTarget ? $"a new target ({heldOff:0.0}′ from {held.Value.Name})" : plan.SlewReason;
+        Logger.Info($"[ObsServices] Run next observation: {plan.TaskName}: {(acquire ? "acquiring" : "already on target")} ({why}; same target within {SameTargetArcmin:0.#}′)");
         Active = new TaskContext(plan, plan.Parameters);
 
         if (held != null && !sameTarget) {
@@ -528,7 +538,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
                 ObservationStatus = $"{plan.TargetName}: acquiring";
                 await RunSlotAsync(acquireTarget, progress, ct, steps);
             } else {
-                await handle.ProgressAsync(0.0, $"already on {plan.TargetName}, not acquiring again");
+                await handle.ProgressAsync(0.0, $"already on {plan.TargetName} ({why}), not acquiring again");
             }
 
             SetHeld((plan.TargetName, plan.RaJ2000Deg, plan.DecJ2000Deg));

@@ -435,7 +435,10 @@ public class ObservatoryAgent : SiteAgent {
         var exposures = frames.Select((f, i) => new PlannedExposure(i, f.Seconds, f.FilterFor(Binding.FilterWheelEntity), f.Binning, f.Gain, f.Offset, f.ReadoutMode)).Where(p => !have.Contains(p.Index)).ToList();
         var reading = mount?.Read();
         var needsSlew = exposures.Count > 0 && (reading == null || AlreadyOn(reading, task.Target.RaDeg, task.Target.DecDeg) == null);
+        var offArcmin = reading is { RightAscensionJ2000Deg: { } mra, DeclinationJ2000Deg: { } mdec } ? Astro.SeparationDeg(mra, mdec, task.Target.RaDeg, task.Target.DecDeg) * 60 : (double?)null;
         return new TaskPlan(task.Id, task.Name, task.Target.Name, task.Target.RaDeg, task.Target.DecDeg, needsSlew, handle.Attempt, frames.Count, have.Count, exposures) {
+            MountState = reading?.State,
+            MountOffArcmin = offArcmin,
             RotationDeg = task.Target.RotationDeg,
             Guide = task.Guide,
             DitherEvery = task.DitherEvery,
@@ -813,6 +816,19 @@ public sealed record PlannedExposure(int Index, double Seconds, string? Filter, 
 public sealed record TaskPlan(string TaskId, string TaskName, string TargetName, double RaJ2000Deg, double DecJ2000Deg, bool NeedsSlew, int Attempt, int TotalFrames, int FramesHeld, IReadOnlyList<PlannedExposure> Exposures) {
     /// <summary>Nothing to take: the service holds every frame already.</summary>
     public bool NothingLeft => Exposures.Count == 0;
+
+    /// <summary>What the mount was doing when the plan was made (null: no mount reading).</summary>
+    public MountState? MountState { get; init; }
+
+    /// <summary>How far the mount pointed from the target when the plan was made, arcminutes (null: no coordinates).</summary>
+    public double? MountOffArcmin { get; init; }
+
+    /// <summary>Why <see cref="NeedsSlew"/> is what it is, for a log line.</summary>
+    public string SlewReason => !NeedsSlew ? $"the mount tracks {MountOffArcmin:0.0}′ from it"
+        : MountState == null ? "no mount reading"
+        : MountState != Devices.MountState.Tracking ? $"the mount is {MountState.ToString()!.ToLowerInvariant()}, not tracking"
+        : MountOffArcmin == null ? "the mount reports no coordinates"
+        : $"the mount is {MountOffArcmin:0.0}′ off it";
 
     /// <summary>Camera rotation asked for, degrees east of north, or null.</summary>
     public double? RotationDeg { get; init; }
