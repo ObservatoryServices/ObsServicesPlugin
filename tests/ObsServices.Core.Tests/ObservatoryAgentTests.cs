@@ -23,6 +23,7 @@ public class SiteBindingTests {
             new InstrumentInfo { Id = "m1", Name = "mount", Mount = "m1", Optics = "ota1", Camera = "cam1" },
             new InstrumentInfo { Id = "m2", Name = "altaz", Mount = "m2" },
         },
+        Enclosures = { new EnclosureInfo { Entity = "shed", Opening = { new OpeningInfo { Joint = "roof", Closed = 0, Open = 4600 } } } },
     };
 
     [Test]
@@ -37,7 +38,21 @@ public class SiteBindingTests {
         Assert.That(b.FilterWheelEntity, Is.EqualTo("fw1"), "the wheel is found under the mount by its filter property");
         Assert.That(b.FocuserEntity, Is.EqualTo("foc1"), "the focuser by its focus joint");
         Assert.That(b.RoofEntity, Is.EqualTo("shed"));
-        Assert.That(b.RoofJoints, Is.EqualTo(new[] { "roof" }));
+        Assert.That(b.RoofAzimuthProperty, Is.Null, "a roof does not turn");
+    }
+
+    /// <summary>v10: the enclosure is bound by role from the manifest, a dome with its bearing; an older server's roof is found by its joint.</summary>
+    [Test]
+    public void BindsTheEnclosureByRoleOrByItsRoofJoint() {
+        var site = TwoInstrumentSite();
+        site.Entities.Add(new Entity { Id = "dome", Kind = EntityKind.Component, Instance = "dome", Properties = { new PropertyInfo { Name = "azimuth", Joint = "azimuth" }, new PropertyInfo { Name = "shutter", Joint = "shutter" } } });
+        site.Enclosures.Insert(0, new EnclosureInfo { Entity = "dome", Opening = { new OpeningInfo { Joint = "shutter", Closed = 0, Open = 82.5 } }, Azimuth = "azimuth" });
+        var b = SiteBinding.FromManifest(site);
+        Assert.That((b.RoofEntity, b.RoofAzimuthProperty), Is.EqualTo(("dome", "azimuth")), "the first enclosure, with the property that is its bearing");
+
+        site.Enclosures.Clear();
+        b = SiteBinding.FromManifest(site);
+        Assert.That((b.RoofEntity, b.RoofAzimuthProperty), Is.EqualTo(("shed", (string?)null)), "no enclosures listed (an older server): the roof joint finds the shed, and a dome is nobody's");
     }
 
     [Test]
@@ -69,6 +84,96 @@ public class ObservatoryAgentStateTests {
         public Task Bind(Manifest m) => (Task)typeof(ObservatoryAgent).GetMethod("OnManifestAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { m, CancellationToken.None })!;
 
         public Task<StateMsg?> Sample() => (Task<StateMsg?>)typeof(ObservatoryAgent).GetMethod("StateAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { CancellationToken.None })!;
+
+        public List<Entity> Declared() => ((IEnumerable<Entity>)typeof(ObservatoryAgent).GetMethod("DeclaredEntities", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, Array.Empty<object>())!).ToList();
+    }
+
+    /// <summary>v10: a dome reports its state (error for a fault), bearing and flags, and declares what its driver can set.</summary>
+    [Test]
+    public async Task ADomeReportsItsBearingAndFlagsAndDeclaresWhatItCanSet() {
+        var clock = new FakeClock();
+        var dome = new FakeRoof(clock) { AzimuthDeg = 90, CanFollow = false };
+        var agent = new Probe(new DeviceSet { Mount = new FakeMount(clock, 37.8, -122.3), Roof = dome });
+        var manifest = new Manifest {
+            Entities = {
+                new Entity { Id = "dome", Kind = EntityKind.Component, Instance = "dome", Properties = { new PropertyInfo { Name = "azimuth", Joint = "azimuth" }, new PropertyInfo { Name = "shutter", Joint = "shutter" } } },
+                new Entity { Id = "m", Kind = EntityKind.Component, Instance = "mount", Parent = "dome", Properties = { new PropertyInfo { Name = "ra", Joint = "ra" }, new PropertyInfo { Name = "dec", Joint = "dec" } } },
+            },
+            Instruments = { new InstrumentInfo { Id = "m", Mount = "m" } },
+            Enclosures = { new EnclosureInfo { Entity = "dome", Opening = { new OpeningInfo { Joint = "shutter", Closed = 0, Open = 82.5 } }, Azimuth = "azimuth" } },
+        };
+        await agent.Bind(manifest);
+
+        var declared = agent.Declared().Single(e => e.Id == "dome");
+        Assert.That(declared.Property("state")!.Writable, Is.True, "the driver opens and closes");
+        Assert.That(declared.Property("state")!.Values, Is.EqualTo(new[] { "closed", "opening", "open", "closing", "error" }));
+        Assert.That(declared.Property("azimuth")!.Writable, Is.True);
+        Assert.That(declared.Property("following")!.Writable, Is.False, "this driver cannot follow; the library's word is overridden");
+        Assert.That(declared.Properties.Any(p => p.Name == "shutter"), Is.False, "never the joints that open it");
+
+        var s = (await agent.Sample())!;
+        Assert.That(s.State["dome"]["state"].AsText(), Is.EqualTo("closed"));
+        Assert.That(s.State["dome"]["azimuth"].AsDouble(), Is.EqualTo(90));
+        Assert.That((s.State["dome"]["slewing"].AsBool(), s.State["dome"]["following"].AsBool(), s.State["dome"]["at_park"].AsBool(), s.State["dome"]["at_home"].AsBool()), Is.EqualTo((false, false, false, true)));
+        Assert.That(s.State["dome"].ContainsKey("shutter"), Is.False);
+
+        dome.Fault = true;
+        Assert.That((await agent.Sample())!.State["dome"]["state"].AsText(), Is.EqualTo("error"), "a shutter fault is an error, not closed");
+        dome.Fault = false;
+
+        // sets: the state, the bearing (which stops following), and following where the driver can
+        var set = typeof(ObservatoryAgent).GetMethod("OnSetAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        Assert.That(set, Is.Not.Null, "the set handler the service's `set` command reaches");
+        Task<SetReply> Set(string prop, Value v) => (Task<SetReply>)set!.Invoke(agent, new object[] { "r1", "dome", new Dictionary<string, Value> { [prop] = v }, CancellationToken.None })!;
+        var opened = await Set("state", "open");
+        Assert.That((opened.Status, dome.Read().Activity), Is.EqualTo((SetStatus.Done, RoofActivity.Open)));
+        Assert.That((await Set("state", "ajar")).Status, Is.EqualTo(SetStatus.Unsupported));
+        var turned = await Set("azimuth", 180.0);
+        Assert.That((turned.Status, dome.AzimuthDeg, turned.Observed!["azimuth"].AsDouble()), Is.EqualTo((SetStatus.Done, (double?)180.0, (double?)180.0)));
+        Assert.That((await Set("following", true)).Status, Is.EqualTo(SetStatus.Unsupported), "this driver cannot follow");
+        dome.CanFollow = true;
+        Assert.That(((await Set("following", true)).Status, dome.Following), Is.EqualTo((SetStatus.Done, true)));
+        await Set("azimuth", 45.0);
+        Assert.That(dome.Following, Is.False, "turning it by hand stops it following");
+        Assert.That((await Set("shutter", 10.0)).Status, Is.EqualTo(SetStatus.Unsupported), "the joints that open it are the service's to pose");
+    }
+
+    /// <summary>v9: the camera's binning modes and whether it reads out a part are declared together, once the camera is connected.</summary>
+    [Test]
+    public async Task TheCameraDeclaresItsBinningModesAndPartsAndReportsWhatItIsSetTo() {
+        var clock = new FakeClock();
+        var camera = new FakeCamera(clock) { Width = 96, Height = 64 };
+        var agent = new Probe(new DeviceSet { Mount = new FakeMount(clock, 37.8, -122.3), Camera = camera });
+        var manifest = new Manifest {
+            Entities = {
+                new Entity { Id = "m", Kind = EntityKind.Component, Instance = "mount", Properties = { new PropertyInfo { Name = "ra", Joint = "ra" }, new PropertyInfo { Name = "dec", Joint = "dec" } } },
+                new Entity { Id = "cam", Kind = EntityKind.Component, Instance = "cam", Parent = "m" },
+            },
+            Instruments = { new InstrumentInfo { Id = "m", Mount = "m", Camera = "cam" } },
+        };
+        await agent.Bind(manifest);
+
+        var cam = agent.Declared().Single(e => e.Id == "cam");
+        Assert.That(cam.Property(Channels.CameraBinning)!.Values, Is.EqualTo(new[] { "1x1", "2x2" }));
+        Assert.That(cam.Property(Channels.CameraRoi)!.Values, Is.EqualTo(new[] { "full", "free" }));
+        Assert.That(cam.Property(Channels.CameraBinning)!.Writable, Is.Null, "the mode is asked per exposure, not set");
+
+        camera.CanSubSample = false;
+        Assert.That(agent.Declared().Single(e => e.Id == "cam").Property(Channels.CameraRoi)!.Values, Is.EqualTo(new[] { "full" }), "a camera that reads out its whole frame only says so");
+
+        camera.Connected = false;
+        Assert.That(agent.Declared().Any(e => e.Id == "cam"), Is.False, "nothing is said of a camera that is not connected; the library's list stands until it is");
+        camera.Connected = true;
+
+        // telemetry says the mode and the part the camera is set to
+        var idle = (await agent.Sample())!;
+        Assert.That(idle.State["cam"][Channels.CameraBinning].AsText(), Is.EqualTo("1x1"));
+        Assert.That(idle.State["cam"][Channels.CameraRoi].AsText(), Is.EqualTo("full"));
+        await camera.ExposeAsync(new ExposureRequest(0.01, "L", "x", 0, 0, "t", "t", 0, 1, Binning: 2, Roi: new Roi(8, 8, 48, 32)), default);
+        var binned = (await agent.Sample())!;
+        Assert.That(binned.State["cam"][Channels.CameraBinning].AsText(), Is.EqualTo("2x2"));
+        Assert.That(binned.State["cam"][Channels.CameraRoi].AsText(), Is.EqualTo("8,8,48,32"));
+        Assert.That(camera.Frames, Is.Empty, "no sink, no frame");
     }
 
     [Test]
@@ -94,7 +199,7 @@ public class ObservatoryAgentStateTests {
         var parked = (await agent.Sample())!;
         Assert.That(parked.State["m"]["mode"].AsText(), Is.EqualTo("parked"));
         Assert.That(parked.State["shed"]["state"].AsText(), Is.EqualTo("closed"));
-        Assert.That(parked.State["shed"]["roof"].AsDouble(), Is.EqualTo(0));
+        Assert.That(parked.State["shed"].ContainsKey("roof"), Is.False, "the state is reported, never the joints that open it; the service poses the twin");
         Assert.That(parked.State["fw"]["filter"].AsText(), Is.EqualTo("L"));
         Assert.That(parked.State["foc"]["focus"].AsDouble(), Is.EqualTo(1234));
         Assert.That(parked.State["cam"]["state"].AsText(), Is.EqualTo("idle"));
@@ -110,7 +215,7 @@ public class ObservatoryAgentStateTests {
         Assert.That(tracking.State["m"]["dec"].AsDouble(), Is.EqualTo(89.26).Within(1e-9));
         Assert.That(tracking.State["m"]["ra_deg"].AsDouble(), Is.EqualTo(37.95).Within(0.01), "ra_deg is the sky right ascension");
         Assert.That(tracking.State["shed"]["state"].AsText(), Is.EqualTo("open"));
-        Assert.That(tracking.State["shed"]["roof"].AsDouble(), Is.EqualTo(2400));
+        Assert.That(tracking.State["shed"].ContainsKey("slewing"), Is.False, "a roof does not turn, so it has no bearing flags");
 
         Assert.That(tracking.State["m"]["dec_deg"].AsDouble(), Is.EqualTo(89.26).Within(1e-9), "sky declination beside the joint");
         Assert.That(tracking.State["m"].ContainsKey("pier_side"), Is.False, "a fork mount has no pier side");

@@ -3,12 +3,14 @@ using NINA.Core.Enum;
 using NINA.Core.Model;
 using NINA.Core.Model.Equipment;
 using NINA.Core.Utility;
+using NINA.Equipment.Equipment.MyCamera;
 using NINA.Equipment.Interfaces.Mediator;
 using NINA.Equipment.Model;
 using NINA.Image.ImageData;
 using NINA.Profile.Interfaces;
 using NINA.WPF.Base.Interfaces.Mediator;
 using ObsServices.Core.Devices;
+using ObsServices.Core.Protocol;
 
 namespace ObsServicesPlugin.Nina;
 
@@ -68,8 +70,71 @@ public sealed class NinaCamera : ICameraDevice {
 
             externalStart = null;
             expectedSeconds = null;
-            return new CameraReading(true, activity, temperature, 0, 0);
+            return new CameraReading(true, activity, temperature, 0, 0, info.BinX, info.BinY, CurrentRoi(info));
         }
+    }
+
+    /// <summary>The part the camera is set to read out, or null for the whole frame.</summary>
+    private static Roi? CurrentRoi(CameraInfo info) =>
+        info.IsSubSampleEnabled && info.SubSampleWidth > 0 && info.SubSampleHeight > 0 && (info.SubSampleX > 0 || info.SubSampleY > 0 || info.SubSampleWidth < info.XSize || info.SubSampleHeight < info.YSize)
+            ? new Roi(info.SubSampleX, info.SubSampleY, info.SubSampleWidth, info.SubSampleHeight)
+            : null;
+
+    /// <summary>The camera's modes, sub-sampling and sensor size (v9), from N.I.N.A.'s camera info; unknown until connected.</summary>
+    public CameraCapabilities Capabilities {
+        get {
+            var info = camera.GetInfo();
+
+            if (info == null || !info.Connected) {
+                return CameraCapabilities.Unknown;
+            }
+
+            var modes = (info.BinningModes ?? Enumerable.Empty<BinningMode>()).Where(m => m.X > 0 && m.Y > 0).Select(m => ((int)m.X, (int)m.Y)).Distinct().ToList();
+
+            if (modes.Count == 0) {
+                modes.Add((1, 1));
+            }
+
+            return new CameraCapabilities(modes, info.CanSubSample, info.XSize, info.YSize);
+        }
+    }
+
+    /// <summary>
+    /// The capture N.I.N.A. is handed for one frame: the binning asked, else what the camera is set to; gain and offset
+    /// asked, else the camera's own (−1); the part asked as a sub-sample in unbinned sensor pixels, which is the
+    /// convention N.I.N.A.'s drivers expect (ASCOM divides by the binning itself).
+    /// </summary>
+    public static CaptureSequence CaptureFor(double seconds, int? binning, int? gain, int? offset, Roi? roi, CameraInfo? info, int progressCount, int totalCount) {
+        var bin = binning is { } b && b > 0 ? (short)b : info is { Connected: true, BinX: > 0, BinY: > 0 } ? info.BinX : (short)1;
+        var binY = binning is { } b2 && b2 > 0 ? (short)b2 : info is { Connected: true, BinX: > 0, BinY: > 0 } ? info.BinY : bin;
+        var sequence = new CaptureSequence(seconds, CaptureSequence.ImageTypes.LIGHT, null, new BinningMode(bin, binY), 1) {
+            Gain = gain ?? -1,
+            Offset = offset ?? -1,
+            ProgressExposureCount = progressCount,
+            TotalExposureCount = totalCount,
+        };
+
+        if (roi != null) {
+            sequence.EnableSubSample = true;
+            sequence.SubSambleRectangle = new ObservableRectangle(roi.X, roi.Y, roi.Width, roi.Height);
+        }
+
+        return sequence;
+    }
+
+    /// <summary>What the Observation step shows for an exposure's camera asks: "2×2", "800×600 at 100,50", or nothing.</summary>
+    public static string Describe(int? binning, Roi? roi) {
+        var parts = new List<string>();
+
+        if (binning is { } b && b > 1) {
+            parts.Add($"{b}×{b}");
+        }
+
+        if (roi != null) {
+            parts.Add($"{roi.Width}×{roi.Height} at {roi.X},{roi.Y}");
+        }
+
+        return string.Join(" ", parts);
     }
 
     /// <summary>An exposure of this length is about to be taken by N.I.N.A.'s own instruction (the sequencer block says so), so the telemetry can report its full length while it runs.</summary>
@@ -89,10 +154,7 @@ public sealed class NinaCamera : ICameraDevice {
 
     public async Task ExposeAsync(ExposureRequest request, CancellationToken cancellationToken) {
         // The filter wheel is driven by the agent before the exposure, so no FilterType here.
-        var sequence = new CaptureSequence(request.Seconds, CaptureSequence.ImageTypes.LIGHT, null, new BinningMode(1, 1), 1) {
-            ProgressExposureCount = request.FrameIndex + 1,
-            TotalExposureCount = request.FrameCount,
-        };
+        var sequence = CaptureFor(request.Seconds, request.Binning, request.Gain, request.Offset, request.Roi, camera.GetInfo(), request.FrameIndex + 1, request.FrameCount);
         var progress = new Progress<ApplicationStatus>();
 
         lock (gate) {

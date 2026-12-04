@@ -55,15 +55,71 @@ public static class Channels {
 
     public static string CameraStateExposing(string filter) => $"exposing {filter}";
 
-    // ---- roofs, filter wheels, focusers --------------------------------------------------------
+    /// <summary>The binning mode the sensor reads out in, <c>2x2</c>; the property's values are the modes the camera has (v9).</summary>
+    public const string CameraBinning = "binning";
 
-    /// <summary><c>closed</c> | <c>opening</c> | <c>open</c> | <c>closing</c> (next to the <c>roof*</c> joint properties).</summary>
+    /// <summary>The part of the sensor read out: <c>full</c>, or <c>x,y,width,height</c> in the sensor's own pixels (v9).</summary>
+    public const string CameraRoi = "roi";
+
+    public const string RoiFull = "full";
+
+    /// <summary>Among the <c>roi</c> property's values: the camera reads out any part asked for.</summary>
+    public const string RoiFree = "free";
+
+    /// <summary>The coarsest binning an exposure may ask for.</summary>
+    public const int MaxBinning = 16;
+
+    /// <summary>The mode as a camera's <c>binning</c> property writes it: <c>2x2</c>.</summary>
+    public static string BinningMode(int x, int y) => $"{x}x{y}";
+
+    public static string BinningMode(int n) => BinningMode(n, n);
+
+    /// <summary>The square mode a <c>binning</c> value names (<c>2x2</c>, <c>2×2</c>, <c>2</c> → 2); null when not square or not a mode.</summary>
+    public static int? BinningOf(string? mode) {
+        if (string.IsNullOrWhiteSpace(mode)) {
+            return null;
+        }
+
+        var m = mode.Trim().ToLowerInvariant().Replace('×', 'x');
+        var cut = m.IndexOf('x');
+        var a = cut < 0 ? m : m[..cut];
+        var b = cut < 0 ? m : m[(cut + 1)..];
+
+        if (!int.TryParse(a.Trim(), out var ax) || !int.TryParse(b.Trim(), out var by)) {
+            return null;
+        }
+
+        return ax == by && ax >= 1 && ax <= MaxBinning ? ax : null;
+    }
+
+    // ---- enclosures (roofs, clamshells, domes), filter wheels, focusers -------------------------
+
+    /// <summary>
+    /// Every enclosure's <c>state</c>: <c>closed</c> | <c>opening</c> | <c>open</c> | <c>closing</c> | <c>error</c>
+    /// (v10). Set <c>open</c> or <c>closed</c> to move it. The agent reports the state and never the joints that open
+    /// it; the service poses the twin from the manifest's <c>enclosures</c>.
+    /// </summary>
     public const string RoofState = "state";
 
     public const string RoofClosed = "closed";
     public const string RoofOpening = "opening";
     public const string RoofOpen = "open";
     public const string RoofClosing = "closing";
+
+    /// <summary>The driver says the shutter is in a fault, or does not know where it is.</summary>
+    public const string RoofError = "error";
+
+    public static readonly string[] RoofStates = { RoofClosed, RoofOpening, RoofOpen, RoofClosing, RoofError };
+
+    /// <summary>An enclosure that turns (a dome) is turning to a bearing; its bearing is the property the manifest names.</summary>
+    public const string EnclosureSlewing = "slewing";
+
+    /// <summary>It follows the telescope; set to start or stop.</summary>
+    public const string EnclosureFollowing = "following";
+
+    public const string EnclosureAtPark = "at_park";
+
+    public const string EnclosureAtHome = "at_home";
 
     /// <summary>Filter wheels: the filter in the light path.</summary>
     public const string Filter = "filter";

@@ -204,11 +204,14 @@ public class AgentIntegrationTests {
                 Assert.That(setDone["status"]!.GetValue<string>(), Is.EqualTo("done"), setDone.ToJsonString());
                 Assert.That(agent.Focuser.Position, Is.EqualTo(4321));
 
-                // the roof through its travel joint
-                set = await ServerFixture.PostAsync($"/api/sites/{siteId}/set", new { entity = shed, values = new { roof = 2400 } });
+                // the roof through its state (v10): the manifest names it as an enclosure, the service poses the joint
+                Assert.That(agent.Manifest.Enclosure(shed)?.Opening.Select(o => o.Joint), Is.EqualTo(new[] { "roof" }), "the shed is the site's enclosure");
+                set = await ServerFixture.PostAsync($"/api/sites/{siteId}/set", new { entity = shed, values = new { state = "open" } });
                 setDone = await WaitForSet(siteId, set["id"]!.GetValue<string>(), TimeSpan.FromSeconds(10));
                 Assert.That(setDone["status"]!.GetValue<string>(), Is.EqualTo("done"), setDone.ToJsonString());
-                Assert.That(agent.Roof.Read(), Is.EqualTo(RoofActivity.Open));
+                Assert.That(agent.Roof.Read().Activity, Is.EqualTo(RoofActivity.Open));
+                state = await WaitForState(siteId, s => s["latest"]![Channels.Channel(shed, "roof")]?.GetValue<double>() > 1000, TimeSpan.FromSeconds(5));
+                Assert.That(state["latest"]![Channels.Channel(shed, "roof")]!.GetValue<double>(), Is.EqualTo(agent.Manifest.Enclosure(shed)!.Opening[0].Open), "the service posed the roof at its open value from the state alone");
 
                 // an unsupported command is acked as such, not dropped
                 await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "set_time_scale", factor = 10 });

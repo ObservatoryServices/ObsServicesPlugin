@@ -1,3 +1,5 @@
+using ObsServices.Core.Protocol;
+
 namespace ObsServices.Core.Devices;
 
 /// <summary>
@@ -66,17 +68,42 @@ public enum CameraActivity {
     ReadingOut,
 }
 
-public sealed record CameraReading(bool Connected, CameraActivity Activity, double? TemperatureC, double ExposureSeconds, double ExposureRemainingSeconds) {
+/// <param name="BinX">The binning the camera is set to now (0 = unknown).</param>
+/// <param name="Roi">The part of the sensor the camera is set to read out; null = the whole frame.</param>
+public sealed record CameraReading(bool Connected, CameraActivity Activity, double? TemperatureC, double ExposureSeconds, double ExposureRemainingSeconds, int BinX = 0, int BinY = 0, Roi? Roi = null) {
     public static readonly CameraReading Disconnected = new(false, CameraActivity.Disconnected, null, 0, 0);
+}
+
+/// <summary>
+/// What the camera can do, as the agent declares it (v9): the binning modes it has, whether it reads out a part of
+/// the sensor on request, and the sensor's size in its own pixels. Empty while the camera is not connected.
+/// </summary>
+public sealed record CameraCapabilities(IReadOnlyList<(int X, int Y)> BinningModes, bool CanSubSample, int SensorWidth, int SensorHeight) {
+    public static readonly CameraCapabilities Unknown = new(Array.Empty<(int, int)>(), false, 0, 0);
+
+    /// <summary>The modes as the camera's <c>binning</c> property lists them (<c>1x1</c>, <c>2x2</c>, …; non-square ones too, the service skips those).</summary>
+    public IEnumerable<string> BinningValues => BinningModes.Select(m => Channels.BinningMode(m.X, m.Y));
+
+    /// <summary>The <c>roi</c> property's values: <c>full</c>, plus <c>free</c> when any part can be asked for.</summary>
+    public IEnumerable<string> RoiValues => CanSubSample ? new[] { Channels.RoiFull, Channels.RoiFree } : new[] { Channels.RoiFull };
+
+    public bool HasBinning(int n) => BinningModes.Any(m => m.X == n && m.Y == n);
 }
 
 /// <summary>One frame to take, with the context the host may want to write into the file.</summary>
 /// <param name="FrameIndex">Which exposure of the task this is, 0-based through the sequence with every count expanded; the frame's slot (v7 <c>frame_index</c>).</param>
 /// <param name="Attempt">How many times the task had been started before this run; 0 the first time (v7 <c>attempt</c>).</param>
-public sealed record ExposureRequest(double Seconds, string Filter, string TargetName, double RaJ2000Deg, double DecJ2000Deg, string TaskId, string TaskName, int FrameIndex, int FrameCount, int Attempt = 0);
+/// <param name="Binning">n for n×n (v9); null = as the camera stands.</param>
+/// <param name="Roi">The part of the sensor to read out (v9); null = the whole frame.</param>
+/// <param name="Gain">Camera gain; null = the camera's own.</param>
+/// <param name="Offset">Camera offset; null = the camera's own.</param>
+public sealed record ExposureRequest(double Seconds, string Filter, string TargetName, double RaJ2000Deg, double DecJ2000Deg, string TaskId, string TaskName, int FrameIndex, int FrameCount, int Attempt = 0, int? Binning = null, Roi? Roi = null, int? Gain = null, int? Offset = null);
 
 public interface ICameraDevice {
     CameraReading Read();
+
+    /// <summary>What the camera can do; <see cref="CameraCapabilities.Unknown"/> until it is connected.</summary>
+    CameraCapabilities Capabilities { get; }
 
     /// <summary>Take and store one frame; returns when it is downloaded. Cancellation aborts the exposure.</summary>
     Task ExposeAsync(ExposureRequest request, CancellationToken cancellationToken);
@@ -98,17 +125,39 @@ public enum RoofActivity {
     Opening,
     Open,
     Closing,
+    /// <summary>The driver reports a shutter fault.</summary>
+    Error,
 }
 
-/// <summary>A roll-off roof or a dome shutter: whatever stands between the telescope and the sky.</summary>
+/// <summary>
+/// What an enclosure reports (v10): the shutter or roof's state, and for one that turns, its bearing and flags.
+/// </summary>
+/// <param name="AzimuthDeg">Compass bearing of the opening, 0 north, 90 east; null when it does not turn or does not say.</param>
+/// <param name="CanSetShutter">The driver opens and closes on request.</param>
+/// <param name="CanSetAzimuth">The driver turns to a bearing on request.</param>
+/// <param name="CanFollow">The driver can follow the telescope.</param>
+public sealed record RoofReading(RoofActivity Activity, double? AzimuthDeg = null, bool Slewing = false, bool Following = false, bool AtPark = false, bool AtHome = false, bool CanSetShutter = true, bool CanSetAzimuth = false, bool CanFollow = false) {
+    public static readonly RoofReading Unknown = new(RoofActivity.Unknown, CanSetShutter: false);
+}
+
+/// <summary>
+/// An enclosure: a roll-off roof, a clamshell or a dome, whatever stands between the telescope and the sky. The two
+/// bearing actions are for one that turns; a roof throws <see cref="NotSupportedException"/> from them.
+/// </summary>
 public interface IRoofDevice {
     bool Connected { get; }
 
-    RoofActivity Read();
+    RoofReading Read();
 
     Task OpenAsync(CancellationToken cancellationToken);
 
     Task CloseAsync(CancellationToken cancellationToken);
+
+    /// <summary>Turn the opening to a compass bearing; this stops following.</summary>
+    Task SlewToAzimuthAsync(double degrees, CancellationToken cancellationToken);
+
+    /// <summary>Start or stop following the telescope.</summary>
+    Task SetFollowingAsync(bool on, CancellationToken cancellationToken);
 }
 
 public interface IFocuserDevice {

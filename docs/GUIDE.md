@@ -47,7 +47,7 @@ Target area
     └─ Run next observation
          Acquire target:   Slew to target · Center · Start Guiding   ← when the mount is not on it
          Before exposures: (empty)                                   ← every task
-         Observation:      Switch Filter · Take Exposure             (the plugin's own, leave alone)
+         Observation:      Switch Filter · Take task exposure        (the plugin's own, leave alone)
          After exposures:  (empty)                                   ← every task
          Release target:   Stop Guiding                              ← when leaving the target
          When idle:        (empty)                                   ← after an empty wait
@@ -90,8 +90,8 @@ sequence* is on; that is expected on a cold start.
    inside the block reads that target the way it reads a hand-made one, including the file pattern.
 3. If the rig holds a different target, **Release target** runs. If it is not on this one,
    **Acquire target** runs. Then **Before exposures**.
-4. One frame at a time: filter change if needed, exposure time, binning, gain and offset from the
-   request, Take Exposure. Triggers above get their look before and after each step, so a flip,
+4. One frame at a time: filter change if needed, exposure time, binning, part of the sensor, gain and
+   offset from the request, then the block's own Take task exposure. Triggers above get their look before and after each step, so a flip,
    dither or refocus happens where it would in your own sequence. Each frame is stamped with the
    task and its slot number, announced to the service, and uploaded when asked.
 5. **After exposures**, then the block reports the outcome and returns, still holding the target.
@@ -109,7 +109,9 @@ Besides the target and the exposure list, a request may carry these. All are opt
 | Field | Where it goes |
 |---|---|
 | `rotation_deg` on the target | the target's position angle; Center and Rotate uses it |
-| `binning`, `gain`, `offset` on an exposure | the Take Exposure for those frames |
+| `binning` on an exposure | the camera's mode for those frames; absent = as the camera stands |
+| `roi` on an exposure | the part of the sensor read out (`x`, `y`, `width`, `height`, unbinned pixels from the top left); absent = the whole frame |
+| `gain`, `offset` on an exposure | the exposure step for those frames (not sent by the service yet) |
 | `dither_every` on the task | the nearest Dither trigger, for that task only |
 | `guide` on the task | a parameter, `yes` or `no`, for your logic to branch on |
 | `parameters` on the task | free names and values for your logic to branch on |
@@ -117,7 +119,8 @@ Besides the target and the exposure list, a request may carry these. All are opt
 To branch, drop an **If task parameter** container (category *Telescope Control*) into any slot and
 put the steps inside it. It runs them only when the running task has that parameter
 with that value. Tick *not* to invert. Names available: the request's free parameters, plus `guide`,
-`dither_every`, `rotation_deg`, `task` (its name), `target` and `program`. Examples:
+`dither_every`, `rotation_deg`, `task` (its name), `target`, `program`, and `binning` / `roi` when every exposure
+of the task asks the same. Examples:
 
 - *when `guide` is `no` · not* around Start Guiding: guide unless the request says not to.
 - *when `program` is `survey`* around a short Run Autofocus: focus only for survey requests.
@@ -127,7 +130,7 @@ Outside a task the container never runs, so it is safe anywhere.
 
 ## 6. Watching it
 
-- **In N.I.N.A.** the block's header shows what it is doing (`M 34: exposing Ha 300s (3/12)`), which
+- **In N.I.N.A.** the block's header shows what it is doing (`M 34: exposing Ha 300s 2×2 (3/12)`), which
   target it holds, and the last outcome. The Observation steps show N.I.N.A.'s own progress.
 - **On the service** the task shows running, its frame count, and the frames as they land. The
   sequencer entity's `runner` reads `sequence` while the block is waiting or running and `waiting`
@@ -161,5 +164,9 @@ Outside a task the container never runs, so it is safe anywhere.
 | Frames not on the service | *Share saved frames* off, or the site has not granted the upload yet; see *Frames* status |
 | Block waits, says the plugin is not loaded | the plugin failed to load; see N.I.N.A.'s log |
 | Nothing in the service's log page | *Ship logs* off, or the plugin has not connected since it was turned on |
+| A request for 2×2 is refused by the service | the camera was not connected when the plugin last declared it, or N.I.N.A. lists no such mode; connect the camera and the declaration follows |
+| Frames come back *refused: binned 1×1* | an older plugin ignored the mode; this one reads out in it |
+| The dome or roof shows nothing on the service | N.I.N.A.'s dome is not connected, or the site's assembly has no roof, clamshell or dome part; the plugin binds the site's first enclosure |
+| The dome reads *error* | the shutter driver reports a fault or does not know where the shutter is |
 
 When in doubt, read the night back from the service's log page before opening N.I.N.A.'s files.
