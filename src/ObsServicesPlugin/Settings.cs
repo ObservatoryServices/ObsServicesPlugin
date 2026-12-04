@@ -78,6 +78,12 @@ public sealed class Settings {
         set => options.SetValueBoolean(nameof(AutoConnect), value);
     }
 
+    /// <summary>Agent mode: open the dome or roof before a task when it is closed. Off: a task under a closed enclosure runs and says so.</summary>
+    public bool OpenRoofForTasks {
+        get => options.GetValueBoolean(nameof(OpenRoofForTasks), false);
+        set => options.SetValueBoolean(nameof(OpenRoofForTasks), value);
+    }
+
     public double StateIntervalSeconds {
         get => options.GetValueDouble(nameof(StateIntervalSeconds), 1.0);
         set => options.SetValueDouble(nameof(StateIntervalSeconds), Math.Clamp(value, 0.2, 60));

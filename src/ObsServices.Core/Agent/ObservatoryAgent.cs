@@ -30,6 +30,13 @@ public sealed class ObservatoryAgentOptions {
 
     /// <summary>Close the roof when a <c>safe</c> command arrives.</summary>
     public bool CloseRoofOnSafe { get; set; } = true;
+
+    /// <summary>
+    /// Open the enclosure before a task when it is closed. Off by default: a closed dome is often deliberate (a test,
+    /// a dark run, weather the operator knows about), and the service can open it explicitly with a set or a command.
+    /// Off, a task under a closed enclosure runs anyway and says so once.
+    /// </summary>
+    public bool OpenEnclosureForTasks { get; set; }
 }
 
 /// <summary>
@@ -425,7 +432,11 @@ public class ObservatoryAgent : SiteAgent {
                 throw new InvalidOperationException("camera is not connected");
             }
 
-            await EnsureRoofOpenAsync(handle, ct).ConfigureAwait(false);
+            if (options.OpenEnclosureForTasks) {
+                await EnsureRoofOpenAsync(handle, ct).ConfigureAwait(false);
+            } else if (Binding.RoofEntity != null && devices.Roof is { Connected: true } enclosure && enclosure.Read().Activity != RoofActivity.Open) {
+                await handle.EventAsync($"{task.Name}: the enclosure is {RoofStateOf(enclosure.Read().Activity)}; exposing anyway (open it from the service, or turn on opening it for tasks)", Level.Warn).ConfigureAwait(false);
+            }
 
             if (mount.Read().State == MountState.Parked) {
                 await handle.EventAsync("unparking mount").ConfigureAwait(false);

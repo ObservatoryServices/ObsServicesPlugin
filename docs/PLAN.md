@@ -595,3 +595,6 @@ open it (`opening: [{joint, closed, open}]`) and, for a dome, the property that 
   test sets the shed's `state` and sees the service pose its `roof` joint at the manifest's open value. 78 pass.
 - Not done: N.I.N.A.'s dome mediator offers park and find home; nothing in the protocol asks for them yet. The
   dropout shutter has no driver counterpart and is the service's to pose.
+- Follow-up (same day): the agent used to open the roof before every task. The user: a closed dome is often
+  deliberate (testing). Now `ObservatoryAgentOptions.OpenEnclosureForTasks` (plugin setting *Open the dome for
+  tasks*, default off); off, the task runs under the closed enclosure and says so once as a warn event.
