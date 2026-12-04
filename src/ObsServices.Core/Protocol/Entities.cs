@@ -104,11 +104,42 @@ public sealed class InstrumentInfo {
     public string? Camera { get; set; }
 }
 
+/// <summary>One joint that opens an enclosure: where it stands closed and where open (degrees or millimetres, the joint's own unit).</summary>
+public sealed class OpeningInfo {
+    public string Joint { get; set; } = string.Empty;
+
+    public double Closed { get; set; }
+
+    public double Open { get; set; }
+}
+
+/// <summary>
+/// An enclosure of the site (v10): what stands between its telescopes and the sky, a roll-off roof, a clamshell or a
+/// dome. An agent binds its roof or dome driver to <see cref="Entity"/> and reports its <c>state</c> and, for one that
+/// turns, its bearing under the property <see cref="Azimuth"/> names with whether it is turning, following, parked or
+/// at home. An agent reports the state and never the joints that open it: the service poses the twin from
+/// <see cref="Opening"/>.
+/// </summary>
+public sealed class EnclosureInfo {
+    public string Entity { get; set; } = string.Empty;
+
+    public List<OpeningInfo> Opening { get; set; } = new();
+
+    /// <summary>The property that is its bearing (compass sense, 0 north, 90 east), when it turns.</summary>
+    public string? Azimuth { get; set; }
+}
+
 /// <summary>What a site is made of, as the agent needs to see it. Arrives in <c>welcome</c>.</summary>
 public sealed class Manifest {
     public List<Entity> Entities { get; set; } = new();
 
     public List<InstrumentInfo> Instruments { get; set; } = new();
+
+    /// <summary>The site's enclosures (v10); a site under open sky, or an older server, lists none.</summary>
+    public List<EnclosureInfo> Enclosures { get; set; } = new();
+
+    /// <summary>The enclosure an entity is, when it is one.</summary>
+    public EnclosureInfo? Enclosure(string entity) => Enclosures.FirstOrDefault(e => e.Entity == entity);
 
     public Entity? Entity(string id) => Entities.FirstOrDefault(e => e.Id == id);
 

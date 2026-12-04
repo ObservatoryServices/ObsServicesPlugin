@@ -43,7 +43,8 @@ tests/ObsServicesPlugin.Tests N.I.N.A.-hosted tests; need the Windows desktop ru
    The plugin starts in **telemetry only** mode: the service sees the rig but tasks come back as `skipped` and
    commands are refused in their ack. Untick it to allow remote observations and commands; the switch is live.
 2. The plugin opens the agent socket. The service answers with the site's manifest; the agent binds the chosen
-   instrument's mount and camera, the filter wheel and focuser mated under that mount, and the first roof.
+   instrument's mount and camera, the filter wheel and focuser mated under that mount, and the site's first
+   enclosure (roof, clamshell or dome, named by the manifest).
 3. Every state interval it publishes what N.I.N.A.'s mediators report: the mount's axis angles (the twin's
    joints: hour angle and declination, or on a German equatorial the flipped pose past the pole when N.I.N.A.
    reports the tube west of the pier), `pier_side`, mode, sky RA and Dec, camera state and temperature, filter,
@@ -95,8 +96,9 @@ stays empty.
 The instruction has a **fixed shape**: nothing is added to or removed from the sequence while it runs. It is itself the
 target container, so when a task is claimed its name, coordinates and rotation become the target that Slew, Center,
 Take Exposure, the file pattern and everything in the slots read, exactly as they read a hand-made target. Per task it
-sets the Observation steps' filter, exposure time, binning, gain and offset and runs them in a loop, one Take Exposure
-per frame. Around every step it runs the triggers of every enclosing container the way N.I.N.A.'s own sequential
+sets the Observation steps' filter, exposure time, binning, part of the sensor, gain and offset and runs them in a
+loop, one exposure per frame (the block's own **Take task exposure** step: N.I.N.A.'s Take Exposure plus a binning
+mode and a sub-frame, since the stock subframe instruction takes an explicit rectangle only on 3.3). Around every step it runs the triggers of every enclosing container the way N.I.N.A.'s own sequential
 strategy does, so a meridian flip, dither or autofocus trigger on the loop fires between frames. A task that carries a
 `nina.template` or `nina.target` program runs that program's steps in place of the exposures, its frames numbered as
 they come; a `nina.sequence` program is skipped.
@@ -107,10 +109,11 @@ Temperature Change triggers, the **While connected to the service** condition (o
 minutes), and a seeded Run next observation. Drop it between your own start and end steps and edit it like any sequence.
 
 **Parameters from the request** reach the sequence three ways. The target context carries name, coordinates and
-`rotation_deg`. The Observation steps take an exposure's `binning`, `gain`, `offset` (and the task's `dither_every`,
-which the nearest Dither trigger follows for that task). Everything else is a name the user's own logic can branch
-on with the **If task parameter** container: the request's free `parameters`, plus `guide` (`yes`/`no`),
-`dither_every`, `rotation_deg`, `task`, `target` and `program` under fixed names. The container runs its steps when the
+`rotation_deg`. The Observation steps take an exposure's `binning` and `roi` (protocol v9; absent = as the camera
+stands, and the whole frame), `gain`, `offset` (and the task's `dither_every`, which the nearest Dither trigger
+follows for that task). Everything else is a name the user's own logic can branch on with the **If task parameter**
+container: the request's free `parameters`, plus `guide` (`yes`/`no`), `dither_every`, `rotation_deg`, `task`,
+`target`, `program`, and `binning` / `roi` when the task's exposures agree, under fixed names. The container runs its steps when the
 parameter is present (and equal to the value, when one is given), or the opposite with *not* ticked; outside a task
 it never runs. All of these are optional in the request and absent by default.
 
@@ -131,7 +134,8 @@ whole-sequence programs* is ticked). Add a **`sequencer`** component to the site
 publishes N.I.N.A.'s state to it: software, version, profile, idle/running, the loaded program, the running
 item, installed plugin assemblies, and the telemetry-only switch, which the service can flip through a `set`.
 `set` also slews the mount (`ra_deg`/`dec_deg`), parks or stops it (`mode`), changes filter and focus, and
-opens or closes the roof; the agent declares exactly those as writable. See `docs/PLAN.md`.
+opens or closes the enclosure (`state`), turns a dome (its bearing) or starts and stops its following; the agent
+declares exactly those as writable. See `docs/PLAN.md`.
 
 ## Frames (protocol v6, slots in v7)
 
@@ -172,6 +176,37 @@ slot; nothing is ever guessed from which task happens to be running. A task hand
 carry `have`, the exposures the service already holds: only the others are taken, and with everything held the task
 completes at once without moving anything. Sharing is off by default and independent of telemetry-only mode: frames only ever
 leave the machine, so the mode does not gate them.
+
+## Binning modes and parts of the sensor (protocol v9)
+
+The camera entity **declares** what the camera can do once it is connected: its `binning` property's values are the
+modes N.I.N.A. reports (`1x1`, `2x2`, …), and its `roi` property's values are `full` plus `free` when the camera
+takes sub-frames (every ASCOM camera does). The service holds requests to that: a mode the camera lacks, or a part for
+a camera that reads out its whole frame only, is refused when the task is queued. The declaration is sent again
+whenever it changes, so a camera connected after the plugin is still described (the wheel's filter list rides the
+same way). Telemetry carries the mode and part the camera is set to (`binning` = `2x2`, `roi` = `full` or
+`x,y,width,height`).
+
+An exposure may ask for `binning` (n for n×n) and `roi` (`x`, `y`, `width`, `height` in the sensor's own pixels
+before binning, from the top left, at least 16 a side; N.I.N.A.'s sub-sample convention is the same). Both modes
+of running honour them: the agent's own captures and the sequencer block's Take task exposure. Absent means the
+camera is left as it is for binning and the whole frame for the part, so one task's 2×2 never leaks into the next.
+A frame's `XBINNING` is what the service checks a slot against; a frame binned otherwise than its slot asked is
+refused there, which is why ignoring the mode is not an option. Gain, offset and readout mode are still parsed for
+a future version; the service does not send them.
+
+## Enclosures (protocol v10)
+
+What stands between the telescope and the sky is one thing to the service, whatever it is built like: the welcome's
+manifest names the site's **enclosures**, each with the joints that open it and, for a dome, the property that is its
+bearing. The plugin binds N.I.N.A.'s dome to the first one by role (a roll-off roof driver is a dome with a shutter
+in ASCOM), falling back to a component with a `roof…` joint on an older server. It reports the enclosure's **`state`**
+from the shutter status, `closed`, `opening`, `open`, `closing`, or `error` for a fault, and for a dome its azimuth,
+`slewing`, `following` (N.I.N.A.'s own following counts), `at_park` and `at_home`. It never reports the joints that
+open it: the service poses the twin from the state, so the old "roof open joint" setting is gone. A `set` of
+`state` to `open` or `closed` moves it, a set of the bearing turns a dome (and stops it following), and a set of
+`following` starts or stops it; each is declared writable only where N.I.N.A.'s driver says it can
+(`CanSetShutter`, `CanSetAzimuth`, following). The telemetry-only switch refuses every set as before.
 
 ## Logs (protocol v8)
 

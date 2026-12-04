@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using NUnit.Framework;
 using ObsServices.Core;
@@ -33,9 +34,9 @@ public class ImageTests {
         }
     }
 
-    /// <summary>The observatory assembly plus an <c>uploader</c> instance.</summary>
-    private static async Task<string> CreateSiteWithUploader(string prefix) {
-        var library = Path.Combine(TelescopeServer.Locate().Library!, "assemblies", "observatory.json");
+    /// <summary>The observatory assembly (or another from the library) plus an <c>uploader</c> instance.</summary>
+    private static async Task<string> CreateSiteWithUploader(string prefix, string assemblyFile = "observatory.json") {
+        var library = Path.Combine(TelescopeServer.Locate().Library!, "assemblies", assemblyFile);
         var assembly = JsonNode.Parse(await File.ReadAllTextAsync(library))!.AsObject();
         assembly["instances"]!["spool"] = new JsonObject { ["component"] = "uploader" };
         var siteId = prefix + Guid.NewGuid().ToString("N")[..8];
@@ -46,6 +47,79 @@ public class ImageTests {
             ["location"] = new JsonObject { ["lat_deg"] = Lat, ["lon_deg"] = Lon },
         });
         return siteId;
+    }
+
+    /// <summary>
+    /// v9: the agent declares the camera's modes, the service holds requests to them, a task asking 2×2 and a part
+    /// is read out that way, and the frame it produces fills its slot (a frame binned otherwise would be refused).
+    /// </summary>
+    [Test]
+    public async Task ABinnedPartOfTheSensorIsDeclaredAskedAndFilled() {
+        // an assembly whose imaging train ends on a camera: the instrument carries the modes the camera declares
+        var siteId = await CreateSiteWithUploader("csbin-", "edgehd_imaging.json");
+
+        try {
+            var manifest = await ServerFixture.GetAsync($"/api/sites/{siteId}/entities");
+            var mount = manifest["instruments"]![0]!["id"]!.GetValue<string>();
+            var token = (await ServerFixture.PostAsync($"/api/sites/{siteId}/agent-tokens", new { label = "bin" }))["token"]!.GetValue<string>();
+            var agent = TestAgent.Create(ServerFixture.BaseUrl!, siteId, token, Lat, Lon, spoolDir: spoolDir);
+            agent.StateInterval = TimeSpan.FromMilliseconds(200);
+            agent.Camera.Width = 96;
+            agent.Camera.Height = 64;
+            agent.Camera.BinningModes = new() { (1, 1), (2, 2), (2, 1) };
+            using var runCts = new CancellationTokenSource();
+            var runner = agent.RunAsync(runCts.Token);
+
+            try {
+                await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                var cam = agent.CameraEntity!;
+
+                // the declaration reached the instrument: the square modes, and that a part may be asked
+                var site = await WaitFor(async () => {
+                    var s = await ServerFixture.GetAsync($"/api/sites/{siteId}");
+                    return s["instruments"]?[0]?["binnings"]?.AsArray().Count == 2 ? s : null;
+                }, TimeSpan.FromSeconds(10), "the camera's modes on the instrument");
+                Assert.That(site["instruments"]![0]!["binnings"]!.AsArray().Select(b => b!.GetValue<int>()), Is.EqualTo(new[] { 1, 2 }), "the camera's own square modes, not the library's four");
+                Assert.That(site["instruments"]![0]!["roi"]!.GetValue<bool>(), Is.True);
+                Assert.That(agent.Binding.CameraEntity, Is.EqualTo(cam), "the camera is the train's own entity");
+
+                // a mode the camera lacks is refused at the door
+                var refused = await ServerFixture.Admin.PostAsJsonAsync($"/api/sites/{siteId}/tasks", new { name = "no", instrument = mount, target = new { name = "Vega", ra_deg = 279.23, dec_deg = 38.78 }, sequence = new[] { new { filter = "L", seconds = 5, binning = 4 } } });
+                Assert.That((int)refused.StatusCode, Is.EqualTo(400), await refused.Content.ReadAsStringAsync());
+                Assert.That(await refused.Content.ReadAsStringAsync(), Does.Contain("4×4"));
+
+                // a task at 2×2 on a part of the sensor
+                var record = await ServerFixture.PostAsync($"/api/sites/{siteId}/tasks", new {
+                    name = "Vega binned",
+                    instrument = mount,
+                    target = new { name = "Vega", ra_deg = 279.23, dec_deg = 38.78 },
+                    sequence = new[] { new { filter = "L", seconds = 5, count = 1, binning = 2, roi = new { x = 8, y = 8, width = 48, height = 32 } } },
+                });
+                var taskId = record["task"]!["id"]!.GetValue<string>();
+                var done = await WaitForTask(siteId, taskId, TimeSpan.FromSeconds(30));
+                Assert.That(done["status"]!.GetValue<string>(), Is.EqualTo("completed"), done.ToJsonString());
+                var exposure = agent.Camera.Exposures.Single();
+                Assert.That((exposure.Binning, exposure.Roi), Is.EqualTo(((int?)2, (Roi?)new Roi(8, 8, 48, 32))), "the camera was asked what the task asked");
+
+                var images = await WaitFor(async () => {
+                    var list = (await ServerFixture.GetAsync($"/api/sites/{siteId}/images")).AsArray();
+                    return list.Count == 1 && list.All(r => Received(r!)) ? list : null;
+                }, TimeSpan.FromSeconds(20), "the frame received by the service");
+                var frame = images[0]!;
+                Assert.That((frame["width"]!.GetValue<int>(), frame["height"]!.GetValue<int>()), Is.EqualTo((24, 16)), "the part, binned");
+                Assert.That(frame["binning"]!.GetValue<int>(), Is.EqualTo(2));
+                Assert.That(frame["task_id"]!.GetValue<string>(), Is.EqualTo(taskId), "the frame fills its slot: the binning it says matches what was asked");
+
+                // the camera's channels say what it is set to
+                var state = await WaitForState(siteId, s => s["latest"]![Channels.Channel(cam, Channels.CameraBinning)]?.GetValue<string>() == "2x2", TimeSpan.FromSeconds(5));
+                Assert.That(state["latest"]![Channels.Channel(cam, Channels.CameraRoi)]!.GetValue<string>(), Is.EqualTo("8,8,48,32"));
+            } finally {
+                runCts.Cancel();
+                try { await runner; } catch (OperationCanceledException) { }
+            }
+        } finally {
+            await ServerFixture.DeleteAsync($"/api/sites/{siteId}");
+        }
     }
 
     private static bool Received(JsonNode record) =>

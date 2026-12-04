@@ -112,9 +112,16 @@ public sealed class Exposure {
     /// <summary>Stacked wheels: filter wheel entity id → filter name. Wheels not named are left where they are.</summary>
     public Dictionary<string, string> Filters { get; set; } = new();
 
-    /// <summary>Camera settings for these frames; null = the site's defaults (v8).</summary>
+    /// <summary>
+    /// Binning asked of the camera, <c>n</c> for n×n (v9): one of the modes the camera's <c>binning</c> property
+    /// lists. Null = the camera is left as it is.
+    /// </summary>
     public int? Binning { get; set; }
 
+    /// <summary>The part of the sensor to read out (v9), for a camera whose <c>roi</c> property offers <c>free</c>. Null = the camera is left as it is.</summary>
+    public Roi? Roi { get; set; }
+
+    /// <summary>Gain, offset and readout mode: parsed for a future protocol version, not sent by the service today.</summary>
     public int? Gain { get; set; }
 
     public int? Offset { get; set; }
@@ -128,6 +135,60 @@ public sealed class Exposure {
         }
 
         return wheelEntity != null && Filters.TryGetValue(wheelEntity, out var f) ? f : null;
+    }
+}
+
+/// <summary>
+/// A part of a sensor (v9): a rectangle in the sensor's own pixels, before any binning, <see cref="X"/> from the left
+/// and <see cref="Y"/> from the top of the frame as the camera reads it out.
+/// </summary>
+public sealed record Roi(int X, int Y, int Width, int Height) {
+    /// <summary>The smallest side a region may have.</summary>
+    public const int MinSide = 16;
+
+    /// <summary>As a camera's <c>roi</c> property writes it: <c>x,y,width,height</c>.</summary>
+    public string Text() => $"{X},{Y},{Width},{Height}";
+
+    public override string ToString() => Text();
+
+    /// <summary>Why this is not a region of a sensor <paramref name="sensorWidth"/> × <paramref name="sensorHeight"/> pixels (null when it is; a sensor of unknown size checks shape only).</summary>
+    public string? Check(int? sensorWidth = null, int? sensorHeight = null) {
+        if (Width < MinSide || Height < MinSide) {
+            return $"a region is at least {MinSide} pixels a side";
+        }
+
+        if (X < 0 || Y < 0) {
+            return "a region lies within a sensor";
+        }
+
+        if (sensorWidth is { } w && sensorHeight is { } h && ((long)X + Width > w || (long)Y + Height > h)) {
+            return $"the region {Width}×{Height} at {X}, {Y} does not lie within the {w}×{h} sensor";
+        }
+
+        return null;
+    }
+
+    /// <summary>Parse <c>x,y,width,height</c>; null for anything else (including <c>full</c>).</summary>
+    public static Roi? Parse(string? text) {
+        if (string.IsNullOrWhiteSpace(text)) {
+            return null;
+        }
+
+        var parts = text.Split(',');
+
+        if (parts.Length != 4) {
+            return null;
+        }
+
+        var n = new int[4];
+
+        for (var i = 0; i < 4; i++) {
+            if (!int.TryParse(parts[i].Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out n[i]) || n[i] < 0) {
+                return null;
+            }
+        }
+
+        return new Roi(n[0], n[1], n[2], n[3]);
     }
 }
 

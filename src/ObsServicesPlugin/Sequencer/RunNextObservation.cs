@@ -85,7 +85,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
     private SequentialContainer whenIdle;
     private (string Name, double RaDeg, double DecDeg)? held;
     private SwitchFilter? filterSwitch;
-    private TakeExposure? exposure;
+    private TaskExposure? exposure;
     private InputTarget target;
     private string observationStatus = string.Empty;
 
@@ -270,8 +270,8 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
                 observation.Remove(old);
             }
 
-            filterSwitch = factory!.GetItem<SwitchFilter>();
-            exposure = factory.GetItem<TakeExposure>();
+            filterSwitch = factory!.GetItem<SwitchFilter>() ?? throw new InvalidOperationException("no Switch Filter instruction in the factory");
+            exposure = factory.GetItem<TaskExposure>() ?? throw new InvalidOperationException("the plugin's Take task exposure is not in the factory");
             exposure.ImageType = "LIGHT";
             observation.Add(filterSwitch);
             observation.Add(exposure);
@@ -559,7 +559,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
                     await RunItemAsync(item, steps, progress, ct);
                 }
             } else {
-                await RunExposuresAsync(plugin, handle, plan, filters, progress, ct, steps);
+                await RunExposuresAsync(agent, plugin, handle, plan, filters, progress, ct, steps);
             }
 
             ObservationStatus = $"{plan.TargetName}: after exposures";
@@ -586,7 +586,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         RaisePropertyChanged(nameof(HeldTarget));
     }
 
-    private async Task RunExposuresAsync(Plugin plugin, TaskHandle handle, TaskPlan plan, List<FilterInfo> filters, IProgress<ApplicationStatus> progress, CancellationToken ct, Steps steps) {
+    private async Task RunExposuresAsync(NinaSiteAgent agent, Plugin plugin, TaskHandle handle, TaskPlan plan, List<FilterInfo> filters, IProgress<ApplicationStatus> progress, CancellationToken ct, Steps steps) {
         var taken = plan.FramesHeld;
         var totalSeconds = Math.Max(plan.Exposures.Sum(e => e.Seconds), double.Epsilon);
         var doneSeconds = 0.0;
@@ -608,18 +608,19 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             }
 
             var te = exposure!;
+            // the camera asks (v9): a mode the camera lacks or a part it cannot read out is said once and dropped
+            var (binning, roi) = plugin.Devices.Camera is { } cam ? await agent.CheckCameraAsksAsync(handle, cam, slot.Binning, slot.Roi) : (slot.Binning, slot.Roi);
             te.ExposureTime = slot.Seconds;
             te.ExposureCount = slot.Index;
             te.Gain = slot.Gain ?? -1;
             te.Offset = slot.Offset ?? -1;
-
-            if (slot.Binning is { } b && b > 0) {
-                te.Binning = new BinningMode((short)b, (short)b);
-            }
+            te.Binning = (binning is { } b && b > 0 ? new BinningMode((short)b, (short)b) : null)!; // null: as the camera stands, so one task's mode does not leak into the next
+            te.Roi = roi;
 
             plugin.Slots.Mark(plan.TaskId, slot.Index, plan.Attempt);
             (plugin.Devices.Camera as NinaCamera)?.ExpectExposure(slot.Seconds); // so the camera telemetry shows the length and countdown
-            ObservationStatus = $"{plan.TargetName}: exposing {slot.Filter ?? "current filter"} {slot.Seconds:0.#}s ({slot.Index + 1}/{plan.TotalFrames})";
+            var asks = NinaCamera.Describe(binning, roi);
+            ObservationStatus = $"{plan.TargetName}: exposing {slot.Filter ?? "current filter"} {slot.Seconds:0.#}s{(asks.Length > 0 ? " " + asks : "")} ({slot.Index + 1}/{plan.TotalFrames})";
             await handle.ProgressAsync(doneSeconds / totalSeconds, $"exposing {slot.Filter ?? "current filter"} {slot.Seconds:0.#}s ({slot.Index + 1}/{plan.TotalFrames})");
             await RunItemAsync(te, steps, progress, ct);
             doneSeconds += slot.Seconds;

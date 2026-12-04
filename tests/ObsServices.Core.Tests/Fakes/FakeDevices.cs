@@ -161,6 +161,17 @@ public sealed class FakeCamera : ICameraDevice {
 
     public List<ExposureRequest> Exposures { get; } = new();
 
+    /// <summary>The modes the camera offers; 1×1 and 2×2 by default. Set empty to declare nothing.</summary>
+    public List<(int X, int Y)> BinningModes { get; set; } = new() { (1, 1), (2, 2) };
+
+    public bool CanSubSample { get; set; } = true;
+
+    public CameraCapabilities Capabilities => Connected ? new CameraCapabilities(BinningModes, CanSubSample, Width, Height) : CameraCapabilities.Unknown;
+
+    /// <summary>What the camera is set to: the last exposure's asks, as a real camera keeps them.</summary>
+    private int bin = 1;
+    private Roi? roi;
+
     /// <summary>Sensor size of the synthetic frames; small so a test moves little.</summary>
     public int Width { get; set; } = 64;
 
@@ -205,16 +216,25 @@ public sealed class FakeCamera : ICameraDevice {
             }
 
             var remaining = activity == CameraActivity.Exposing ? Math.Max(0, (exposureEnd - DateTime.UtcNow).TotalSeconds / clock.TimeScale) : 0;
-            return new CameraReading(true, activity, -10.0, activity == CameraActivity.Exposing ? exposure : 0, remaining);
+            return new CameraReading(true, activity, -10.0, activity == CameraActivity.Exposing ? exposure : 0, remaining, bin, bin, roi);
         }
     }
 
     public async Task ExposeAsync(ExposureRequest request, CancellationToken ct) {
+        int b;
+        Roi? part;
+
         lock (gate) {
             activity = CameraActivity.Exposing;
             exposure = request.Seconds;
             exposureEnd = DateTime.UtcNow + TimeSpan.FromSeconds(request.Seconds * clock.TimeScale);
+            bin = b = request.Binning ?? bin;
+            roi = part = request.Roi;
         }
+
+        // the frame as the camera reads it out: the part asked for (whole sensor otherwise), binned
+        var width = Math.Max(1, (part?.Width ?? Width) / b);
+        var height = Math.Max(1, (part?.Height ?? Height) / b);
 
         var started = Timestamp.Now();
 
@@ -230,16 +250,17 @@ public sealed class FakeCamera : ICameraDevice {
             }
 
             if (FrameTaken is { } sink) {
-                var pixels = Synthesize(Width, Height, seed);
-                var fits = Fits.Write(pixels, Width, Height, new[] {
+                var pixels = Synthesize(width, height, seed);
+                var fits = Fits.Write(pixels, width, height, new[] {
                     new FitsCard("IMAGETYP", "LIGHT", "frame type"),
                     new FitsCard("EXPTIME", request.Seconds, "seconds"),
                     new FitsCard("FILTER", request.Filter),
                     new FitsCard("OBJECT", request.TargetName),
                     new FitsCard("DATE-OBS", DateTimeOffset.FromUnixTimeMilliseconds((long)(started * 1000)).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff")),
-                    new FitsCard("GAIN", 100),
-                    new FitsCard("OFFSET", 50),
-                    new FitsCard("XBINNING", 1),
+                    new FitsCard("GAIN", request.Gain ?? 100),
+                    new FitsCard("OFFSET", request.Offset ?? 50),
+                    new FitsCard("XBINNING", b),
+                    new FitsCard("YBINNING", b),
                     new FitsCard("CCD-TEMP", -10.0),
                     new FitsCard("OBSTASK", request.TaskId, "observatory service task"),
                     new FitsCard("OBSFRAME", request.FrameIndex, "exposure number within the task, 0-based"),
@@ -252,14 +273,14 @@ public sealed class FakeCamera : ICameraDevice {
                     TaskId = request.TaskId,
                     FrameIndex = request.FrameIndex,
                     Attempt = request.Attempt,
-                    Gain = 100,
-                    Offset = 50,
-                    Binning = 1,
+                    Gain = request.Gain ?? 100,
+                    Offset = request.Offset ?? 50,
+                    Binning = b,
                     TemperatureC = -10.0,
                     FileName = $"{request.TargetName}_{request.Filter}_{request.FrameIndex + 1:000}.fits",
                 };
                 lock (gate) Frames.Add((Fits.HashOfUInt16(pixels), fits, info));
-                await sink(pixels, Width, Height, fits, info);
+                await sink(pixels, width, height, fits, info);
             }
         } finally {
             lock (gate) activity = CameraActivity.Idle;
@@ -307,9 +328,29 @@ public sealed class FakeRoof : IRoofDevice {
 
     public double TravelSeconds { get; set; } = 20;
 
-    public RoofActivity Read() => activity;
+    /// <summary>A dome: it turns. Null azimuth = a roof.</summary>
+    public double? AzimuthDeg { get; set; }
+
+    public bool Following { get; private set; }
+
+    public bool Slewing { get; private set; }
+
+    public bool CanSetShutter { get; set; } = true;
+
+    public bool CanSetAzimuth { get; set; } = true;
+
+    public bool CanFollow { get; set; } = true;
+
+    /// <summary>Make the shutter report a fault.</summary>
+    public bool Fault { get; set; }
+
+    public List<string> Calls { get; } = new();
+
+    public RoofReading Read() => new(Fault ? RoofActivity.Error : activity, AzimuthDeg, Slewing, Following, AtPark: AzimuthDeg is 0, AtHome: AzimuthDeg is 90, CanSetShutter: CanSetShutter, CanSetAzimuth: CanSetAzimuth, CanFollow: CanFollow);
 
     public async Task OpenAsync(CancellationToken ct) {
+        Calls.Add("open");
+
         if (activity == RoofActivity.Open) {
             return;
         }
@@ -320,6 +361,8 @@ public sealed class FakeRoof : IRoofDevice {
     }
 
     public async Task CloseAsync(CancellationToken ct) {
+        Calls.Add("close");
+
         if (activity == RoofActivity.Closed) {
             return;
         }
@@ -327,6 +370,31 @@ public sealed class FakeRoof : IRoofDevice {
         activity = RoofActivity.Closing;
         await clock.SleepAsync(TravelSeconds, ct);
         activity = RoofActivity.Closed;
+    }
+
+    public async Task SlewToAzimuthAsync(double degrees, CancellationToken ct) {
+        Calls.Add($"slew {degrees:0.#}");
+
+        if (AzimuthDeg == null) {
+            throw new NotSupportedException("a roof does not turn");
+        }
+
+        Following = false;
+        Slewing = true;
+        await clock.SleepAsync(TravelSeconds / 4, ct);
+        AzimuthDeg = degrees;
+        Slewing = false;
+    }
+
+    public Task SetFollowingAsync(bool on, CancellationToken ct) {
+        Calls.Add(on ? "follow" : "unfollow");
+
+        if (AzimuthDeg == null) {
+            throw new NotSupportedException("a roof does not turn");
+        }
+
+        Following = on;
+        return Task.CompletedTask;
     }
 }
 

@@ -180,10 +180,6 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         set { Settings.StateIntervalSeconds = value; Raise(); }
     }
 
-    public double RoofOpenJointValue {
-        get => Settings.RoofOpenJointValue;
-        set { Settings.RoofOpenJointValue = value; Raise(); }
-    }
 
     public double SameTargetArcmin {
         get => Settings.SameTargetArcmin;
@@ -607,7 +603,6 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
             var options = new ObservatoryAgentOptions {
                 InstrumentKey = string.IsNullOrWhiteSpace(Settings.Instrument) ? null : Settings.Instrument,
                 SequencerKey = string.IsNullOrWhiteSpace(Settings.Sequencer) ? null : Settings.Sequencer,
-                RoofOpenJointValue = Settings.RoofOpenJointValue,
                 SlewToleranceArcmin = Settings.SameTargetArcmin,
                 TelemetryOnly = Settings.TelemetryOnly,
             };
@@ -759,7 +754,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         Settings = new Settings(profiles, Guid.Parse(Identifier));
         Raise(nameof(Settings));
 
-        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(StateIntervalSeconds), nameof(RoofOpenJointValue), nameof(SameTargetArcmin), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect), nameof(ShipLogs), nameof(ShipNinaLog), nameof(LogLevelSent), nameof(LogDirectory), nameof(LogStatus) }) {
+        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(StateIntervalSeconds), nameof(SameTargetArcmin), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect), nameof(ShipLogs), nameof(ShipNinaLog), nameof(LogLevelSent), nameof(LogDirectory), nameof(LogStatus) }) {
             Raise(name);
         }
 

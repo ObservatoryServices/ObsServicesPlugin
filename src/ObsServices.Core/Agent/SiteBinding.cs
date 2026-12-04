@@ -4,8 +4,9 @@ namespace ObsServices.Core.Agent;
 
 /// <summary>
 /// Which manifest entities the host's devices stand for. Derived from the manifest: the chosen
-/// instrument's mount and camera, the filter wheel and focuser mated under that mount, and the first
-/// component with roof joints. Everything is optional; unbound devices are simply not published.
+/// instrument's mount and camera, the filter wheel and focuser mated under that mount, and the site's first
+/// enclosure (by role from the manifest's <c>enclosures</c>, v10; a component with a <c>roof…</c> joint on an older
+/// server). Everything is optional; unbound devices are simply not published.
 /// </summary>
 public sealed class SiteBinding {
     public string? InstrumentId { get; init; }
@@ -28,9 +29,11 @@ public sealed class SiteBinding {
 
     public string? FocuserEntity { get; init; }
 
+    /// <summary>The enclosure this agent's roof or dome driver stands for.</summary>
     public string? RoofEntity { get; init; }
 
-    public IReadOnlyList<string> RoofJoints { get; init; } = Array.Empty<string>();
+    /// <summary>The property that is the enclosure's bearing, when it turns (a dome); null for a roof.</summary>
+    public string? RoofAzimuthProperty { get; init; }
 
     /// <summary>The site's <c>sequencer</c> component instance this agent publishes itself to, when the assembly has one.</summary>
     public string? SequencerEntity { get; init; }
@@ -45,10 +48,10 @@ public sealed class SiteBinding {
         var instrument = instrumentKey == null ? manifest.Instruments.FirstOrDefault() : manifest.Instrument(instrumentKey);
         var sequencers = manifest.OfKind(EntityKind.Component).Where(e => e.Component == Channels.SequencerComponent).ToList();
         var sequencer = sequencerKey == null ? sequencers.FirstOrDefault() : sequencers.FirstOrDefault(e => e.Id == sequencerKey || e.Instance == sequencerKey || e.Name == sequencerKey);
-        var roof = manifest.OfKind(EntityKind.Component).Select(e => (Entity: e, Joints: e.Joints().Where(j => j.StartsWith("roof", StringComparison.Ordinal)).ToList())).FirstOrDefault(r => r.Joints.Count > 0);
+        var (roofEntity, roofAzimuth) = Enclosure(manifest);
 
         if (instrument == null) {
-            return new SiteBinding { RoofEntity = roof.Entity?.Id, RoofJoints = roof.Joints ?? new List<string>(), SequencerEntity = sequencer?.Id };
+            return new SiteBinding { RoofEntity = roofEntity, RoofAzimuthProperty = roofAzimuth, SequencerEntity = sequencer?.Id };
         }
 
         var mount = manifest.Entity(instrument.Mount);
@@ -69,9 +72,19 @@ public sealed class SiteBinding {
             CameraEntity = instrument.Camera,
             FilterWheelEntity = below.FirstOrDefault(e => e.Property(Channels.Filter) != null)?.Id,
             FocuserEntity = below.FirstOrDefault(e => e.Joints().Contains(Channels.Focus))?.Id,
-            RoofEntity = roof.Entity?.Id,
-            RoofJoints = roof.Joints ?? new List<string>(),
+            RoofEntity = roofEntity,
+            RoofAzimuthProperty = roofAzimuth,
             SequencerEntity = sequencer?.Id,
         };
+    }
+
+    /// <summary>The site's first enclosure by role; on a server before v10, the first component with a <c>roof…</c> joint.</summary>
+    private static (string? Entity, string? Azimuth) Enclosure(Manifest manifest) {
+        if (manifest.Enclosures.FirstOrDefault() is { } declared) {
+            return (declared.Entity, declared.Azimuth);
+        }
+
+        var legacy = manifest.OfKind(EntityKind.Component).FirstOrDefault(e => e.Joints().Any(j => j.StartsWith("roof", StringComparison.Ordinal)));
+        return (legacy?.Id, null);
     }
 }

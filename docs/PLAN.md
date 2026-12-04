@@ -496,3 +496,102 @@ of each loop iteration, so no task ever found a held target. The held target now
 `MountState`, `MountOffArcmin` and `SlewReason`, and the block logs "acquiring (…)" / "already on target (…)" with
 the reason and the threshold, so the next unexpected acquire explains itself in the log.
 
+
+## Binning modes and regions of interest (protocol v9, planned 2026-11-30, done 2026-12-03)
+
+What the service added (telescope_control working tree, `PROTOCOL_VERSION = 9`): `Exposure.binning` (`n` for n×n,
+1–16) and `Exposure.roi` (`{x, y, width, height}` in the sensor's own pixels before binning, from the top left as the
+camera reads out, at least 16 a side). Absent = the camera is left as it is. The camera entity's `binning` property
+lists the modes the camera has as its `values` (`1x1`, `2x2`; the library's four until the agent declares its own,
+non-square entries ignored), and its `roi` property is `full` or `x,y,width,height`, with `free` among its values when
+the camera reads out any part asked for (an agent whose camera does not lists only `full`). A request asking a mode
+the camera lacks, or a part when the camera lists no `free`, or a part off the train's sensor, is refused when
+queued. A declaration replaces the earlier one entirely, so binning and roi are declared together. A frame whose
+XBINNING differs from what its slot asked is **refused** by attribution, so a plugin that ignores the mode loses the
+frame. Frames do not say their region yet. There is still no gain, offset or readout mode in the protocol.
+
+N.I.N.A. facts that shape the design: `CaptureSequence.Binning / EnableSubSample / SubSambleRectangle`; the camera
+VM applies `SetBinning` then `SetSubSampleArea(x, y, w, h)` per capture, and clears the sub-sample when a sequence
+does not enable one, so a stock Take Exposure always reads the whole frame. Sub-sample coordinates are unbinned
+sensor pixels (the ASCOM driver divides by BinX/BinY), the same convention as the service. `CameraInfo` has
+`BinningModes`, `CanSubSample`, `XSize/YSize`, current `BinX/BinY`, `IsSubSampleEnabled` and `SubSampleX/Y/Width/
+Height`. The stock `TakeSubframeExposure` takes an explicit rectangle only on 3.3 (`SubframeType.DIMENSIONS`,
+expression-backed); 3.2's takes a centred percentage. So the block needs an exposure step of its own.
+
+Plan, in order:
+
+1. **Protocol** (`ObsServices.Core/Protocol`): `Version = 9`; `Roi { X, Y, Width, Height }` with `Text()`
+   (`x,y,width,height`), `Check(sensor?)` and `MinSide = 16`; `Exposure.Roi`; `Binning` stays `int?`; drop nothing.
+   `Channels.CameraBinning = "binning"`, `CameraRoi = "roi"`, `RoiFull = "full"`, `RoiFree = "free"`,
+   `BinningMode(n) => $"{n}x{n}"`, `BinningOf(text)` (square only, 1–16). Tests: round trip, absent stays absent,
+   `BinningOf("2×2") == 2`, `Check` against a sensor.
+2. **Camera device** (`Devices.cs`): `CameraReading` gains `BinX, BinY, Roi?` (what the camera is set to now);
+   `ICameraDevice` gains `CameraCapabilities Capabilities { get; }` = `(IReadOnlyList<(int X, int Y)> BinningModes,
+   bool CanSubSample, int SensorWidth, int SensorHeight)`, empty while disconnected. `ExposureRequest` gains
+   `int? Binning, Roi? Roi` (and `int? Gain, int? Offset` so agent mode honours v8 knobs it already parses).
+3. **Agent** (`ObservatoryAgent`): `DeclaredEntities` declares the bound camera component (not only the fallback
+   device) with `binning` values from the capabilities (`1x1`, `2x2`, …, non-square as `2x1` which the service
+   skips) and `roi` values `full` + `free` when `CanSubSample`, else `full`; both always together. Since modes are
+   known only once the camera connects, keep the last declared snapshot and **re-declare from `StateAsync` when it
+   changes** (also fixes the wheel's filter list arriving after connect). Telemetry: `binning` = `{BinX}x{BinY}`,
+   `roi` = `full` or the rectangle. `PlannedExposure` gains `Roi`; `PlanTask` copies it; agent mode passes
+   binning/roi/gain/offset into `ExposureRequest`. An asked mode the camera lacks, or a part with `CanSubSample`
+   false, is reported as an event and the frame taken as the camera stands (the service already refuses such
+   requests at the door, so this is belt and braces, never a silent substitution: the frame will be refused by
+   attribution if binning differs, which is correct).
+4. **N.I.N.A. camera** (`NinaCamera`): `Capabilities` from `camera.GetInfo()`; `Read()` fills BinX/BinY/Roi;
+   `ExposeAsync` builds the `CaptureSequence` with `Binning = asked ?? current (BinX,BinY)`, `Gain/Offset` (−1 when
+   unasked), `EnableSubSample + SubSambleRectangle` when a part is asked. FakeCamera in the core tests gets the same
+   (modes 1,2; sub-sample on; records what each exposure asked) and the integration test runs a task at 2×2 with a
+   part and checks the frame's XBINNING and size on the service.
+5. **Sequencer block**: a plugin-owned step `TaskExposure : SequenceItem, IExposureItem, IValidatable` (category
+   Telescope Control, hidden from the sidebar or harmless if shown) replaces the factory `TakeExposure` in the
+   Observation slot. It mirrors `TakeExposure.Execute` (capture, image history, `ToImageData`, `PrepareImage`,
+   target name/coordinates/position angle from the nearest `IDeepSkyObjectContainer`, sequence title, `Enqueue`)
+   and adds `Binning` (asked, else the camera's current), `Gain/Offset`, `Roi?` → `EnableSubSample` +
+   `SubSambleRectangle`. `RunExposuresAsync` sets `te.Roi = slot.Roi` and `te.Binning = slot.Binning` (null = as the
+   camera stands, so a 2×2 task does not leak into the next). Its DataTemplate shows time, filter, binning, part and
+   progress like the stock one. Old files holding a `TakeExposure` in Observation are rebuilt anyway (never trusted
+   from a file). Parameters: `binning` and `roi` join `TaskPlan.ParametersOf` under fixed names so If task parameter
+   can branch on them (`roi` as `x,y,width,height`, absent when whole).
+6. **Status and docs**: block header says `2×2` / `800×600 at 100,50` while exposing; README "What a request can
+   ask for" and GUIDE §5 rows for `binning` and `roi`; the camera's modes and `free` show in the service's
+   instrument view once declared. Memory/PLAN notes updated.
+
+Checks before shipping: the nina-3.2 branch builds (`CaptureSequence.EnableSubSample`, `CameraInfo.CanSubSample`
+and `BinningModes` have been in N.I.N.A. since 1.x, but confirm on the merge); a camera whose driver reports
+`CanSubSample` but fails on a part (N.I.N.A. logs "Invalid subsample dimensions" and reads the whole frame): the
+plugin should then event "camera read out the whole frame" rather than claim the part. Not planned: readout_mode
+(no protocol field), frames announcing their region (no protocol field), non-square modes.
+
+Done 2026-12-03 as planned, with these differences: the capability check lives in `ObservatoryAgent.CheckCameraAsksAsync`
+and is shared by the agent loop and the block; the declaration is re-sent from `StateAsync` whenever it changes
+(`DeclareIfChangedAsync`), which also fixes the wheel's filter list arriving after connect; the block's step is
+`TaskExposure` ("Take task exposure", exported, so it can also be used by hand with a `Part` text field); the fake
+camera reads out the part binned, and the integration test `ABinnedPartOfTheSensorIsDeclaredAskedAndFilled` runs on
+the `edgehd_imaging` assembly (the observatory assembly's train ends on no camera, so the instrument there carries no
+modes). `IImageFileSettings.IsFilePathValid` is not in the 3.3 package the plugin builds against, so the step checks
+the folder exists. Not done: readout mode (no protocol field), frames announcing their region, non-square modes.
+
+## Enclosures (protocol v10, 2026-12-03)
+
+Until now a roof was a component with a joint whose name began `roof`, found by that prefix; domes said
+`shutter_state` and bound to nothing; the open position was a number in the plugin's settings and published as the
+joint. Protocol v10 makes an enclosure one thing: the manifest's `enclosures` list names each with the joints that
+open it (`opening: [{joint, closed, open}]`) and, for a dome, the property that is its bearing. Done here:
+
+- `Manifest.Enclosures` / `EnclosureInfo` / `OpeningInfo`; `SiteBinding` binds the first enclosure by role
+  (`RoofEntity`, `RoofAzimuthProperty`), falling back to the `roof…` joint search for an older server. `RoofJoints`
+  is gone.
+- `IRoofDevice.Read()` returns a `RoofReading` (activity incl. `Error`, azimuth, slewing, following, at park, at
+  home, and what the driver can set) and gained `SlewToAzimuthAsync` and `SetFollowingAsync`. `NinaRoof` fills it
+  from `DomeInfo` and `IDomeMediator`; `FakeRoof` can be a dome (`AzimuthDeg`), fault, and refuse abilities.
+- The agent reports `state` (a fault or unknown shutter is `error`, not `closed`) and, for a dome, the bearing and
+  the four flags; never the joints. It declares `state`, the bearing and `following` writable only where the driver
+  can. Sets: `state` open/closed, the bearing (stops following first), `following`.
+- `RoofOpenJointValue` removed from options, settings and the options page. `Channels.RoofError/RoofStates/
+  Enclosure*` added; version 10.
+- Tests: binding by role and by fallback, a dome's declaration/telemetry/sets through `OnSetAsync`, the integration
+  test sets the shed's `state` and sees the service pose its `roof` joint at the manifest's open value. 78 pass.
+- Not done: N.I.N.A.'s dome mediator offers park and find home; nothing in the protocol asks for them yet. The
+  dropout shutter has no driver counterpart and is the service's to pose.

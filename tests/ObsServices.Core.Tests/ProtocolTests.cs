@@ -2,6 +2,7 @@ using System.Text.Json;
 using NUnit.Framework;
 using ObsServices.Core;
 using ObsServices.Core.Agent;
+using ObsServices.Core.Devices;
 using ObsServices.Core.Protocol;
 
 namespace ObsServices.Core.Tests;
@@ -40,7 +41,7 @@ public class ProtocolTests {
         var root = doc.RootElement;
 
         Assert.That(root.GetProperty("type").GetString(), Is.EqualTo("hello"));
-        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(8));
+        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(10));
         Assert.That(root.GetProperty("entities")[0].GetProperty("kind").GetString(), Is.EqualTo("device"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("type").GetString(), Is.EqualTo("number"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("unit").GetString(), Is.EqualTo("C"));
@@ -177,7 +178,7 @@ public class ProtocolTests {
 
         var minimal = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"x","ra_deg":0,"dec_deg":0},"program":{"id":"p","format":"python.script"}}""");
         Assert.That((minimal.Task.Program!.Revision, minimal.Task.Program.Sha256, minimal.Task.Program.Body), Is.EqualTo((0L, "", (string?)null)));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(8));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
     }
 
     [Test]
@@ -204,7 +205,7 @@ public class ProtocolTests {
         Assert.That(Images.IsHash(new string('A', 64)), Is.False, "lowercase only");
         Assert.That(ImageKindExtensions.ParseImageKind("DARKFLAT"), Is.EqualTo(ImageKind.Dark));
         Assert.That(ImageKindExtensions.ParseImageKind("SNAPSHOT"), Is.EqualTo(ImageKind.Other));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(8));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
     }
 
     [Test]
@@ -275,7 +276,7 @@ public class ProtocolTests {
         Assert.That(Logs.Covers("plugin", "plugin.camera"), Is.True);
         Assert.That(Logs.Covers("plugin", "plugins"), Is.False);
         Assert.That(Logs.Capability, Is.EqualTo("logs"));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(8));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
     }
 
     [Test]
@@ -291,6 +292,59 @@ public class ProtocolTests {
         var plain = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"x","ra_deg":0,"dec_deg":0},"sequence":[{"filter":"L","seconds":1}]}""");
         Assert.That((plain.Task.Target.RotationDeg, plain.Task.Sequence[0].Binning, plain.Task.Guide, plain.Task.Parameters), Is.EqualTo(((double?)null, (int?)null, (bool?)null, (Dictionary<string, string>?)null)), "all optional");
         Assert.That(TaskPlan.ParametersOf(plain.Task).ContainsKey("guide"), Is.False);
+    }
+
+    /// <summary>v9: an exposure may ask for a binning mode and a part of the sensor; both absent read and write as before.</summary>
+    [Test]
+    public void BinningModesAndPartsOfTheSensorAreV9() {
+        var assign = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"x","ra_deg":0,"dec_deg":0},"sequence":[{"filter":"L","seconds":30,"count":2,"binning":2,"roi":{"x":100,"y":50,"width":800,"height":600}},{"filter":"R","seconds":30}]}""");
+        var (binned, plain) = (assign.Task.Sequence[0], assign.Task.Sequence[1]);
+        Assert.That(binned.Binning, Is.EqualTo(2));
+        Assert.That(binned.Roi, Is.EqualTo(new Roi(100, 50, 800, 600)));
+        Assert.That(binned.Roi!.Text(), Is.EqualTo("100,50,800,600"));
+        Assert.That((plain.Binning, plain.Roi), Is.EqualTo(((int?)null, (Roi?)null)), "an exposure written before v9 still reads");
+
+        var roundTrip = System.Text.Json.JsonSerializer.Serialize(binned, ProtocolJson.Options);
+        Assert.That(roundTrip, Does.Contain("\"binning\":2").And.Contain("\"roi\":{\"x\":100,\"y\":50,\"width\":800,\"height\":600}"));
+        Assert.That(System.Text.Json.JsonSerializer.Serialize(plain, ProtocolJson.Options), Does.Not.Contain("binning").And.Not.Contain("roi"), "absent, not null, when nothing is asked");
+
+        // a part is checked the way the service checks it
+        var roi = new Roi(100, 50, 800, 600);
+        Assert.That(roi.Check(900, 650), Is.Null);
+        Assert.That(roi.Check(), Is.Null, "a sensor of unknown size checks the shape only");
+        Assert.That(roi.Check(899, 650), Does.Contain("does not lie within"));
+        Assert.That(new Roi(0, 0, 8, 600).Check(), Does.Contain("at least"));
+        Assert.That(Roi.Parse("100, 50, 800, 600"), Is.EqualTo(roi));
+        Assert.That((Roi.Parse("full"), Roi.Parse(""), Roi.Parse("1,2,3")), Is.EqualTo(((Roi?)null, (Roi?)null, (Roi?)null)));
+
+        // a camera's modes as its property writes them
+        Assert.That(new[] { "1x1", "2X2", " 3 × 3 ", "4" }.Select(Channels.BinningOf), Is.EqualTo(new int?[] { 1, 2, 3, 4 }));
+        Assert.That(new[] { "2x1", "0x0", "17x17", "fast" }.Select(Channels.BinningOf), Is.EqualTo(new int?[] { null, null, null, null }), "not square, or not a mode");
+        Assert.That(Channels.BinningMode(2), Is.EqualTo("2x2"));
+
+        // the asks become task parameters when the exposures agree
+        var p = TaskPlan.ParametersOf(assign.Task);
+        Assert.That((p["binning"], p["roi"]), Is.EqualTo(("2", "100,50,800,600")));
+        assign.Task.Sequence[1].Binning = 4;
+        Assert.That(TaskPlan.ParametersOf(assign.Task).ContainsKey("binning"), Is.False, "two modes in one task: no single answer");
+        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
+    }
+
+    /// <summary>v10: the manifest names the site's enclosures, each with the joints that open it and, for a dome, its bearing property.</summary>
+    [Test]
+    public void TheManifestNamesTheSitesEnclosuresV10() {
+        var welcome = (Welcome)ProtocolJson.DecodeDown("""{"type":"welcome","site_id":"s","server_time":1,"manifest":{"entities":[],"instruments":[],"enclosures":[{"entity":"dome-1","opening":[{"joint":"shutter","closed":0.0,"open":82.5},{"joint":"dropout","closed":0.0,"open":90.0}],"azimuth":"azimuth"},{"entity":"roof-1","opening":[{"joint":"roof","closed":0.0,"open":4600.0}]}]}}""");
+        var m = welcome.Manifest;
+        Assert.That(m.Enclosure("dome-1")!.Azimuth, Is.EqualTo("azimuth"));
+        Assert.That(m.Enclosure("dome-1")!.Opening.Select(o => (o.Joint, o.Closed, o.Open)), Is.EqualTo(new[] { ("shutter", 0.0, 82.5), ("dropout", 0.0, 90.0) }));
+        Assert.That((m.Enclosure("roof-1")!.Azimuth, m.Enclosure("roof-1")!.Opening[0].Open), Is.EqualTo(((string?)null, 4600.0)), "a roof has no bearing");
+        Assert.That(m.Enclosure("pier"), Is.Null);
+        var before = (Welcome)ProtocolJson.DecodeDown("""{"type":"welcome","site_id":"s","server_time":1,"manifest":{"entities":[],"instruments":[]}}""");
+        Assert.That(before.Manifest.Enclosures, Is.Empty, "a manifest written before v10, and a site under open sky, have none");
+        Assert.That(Channels.RoofStates, Is.EqualTo(new[] { "closed", "opening", "open", "closing", "error" }));
+        Assert.That((Channels.EnclosureSlewing, Channels.EnclosureFollowing, Channels.EnclosureAtPark, Channels.EnclosureAtHome), Is.EqualTo(("slewing", "following", "at_park", "at_home")));
+        Assert.That(ObservatoryAgent.RoofStateOf(RoofActivity.Unknown), Is.EqualTo("error"), "not knowing is not closed");
+        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
     }
 
     [Test]

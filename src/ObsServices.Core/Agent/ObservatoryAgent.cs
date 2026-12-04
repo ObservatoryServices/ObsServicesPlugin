@@ -18,9 +18,6 @@ public sealed class ObservatoryAgentOptions {
     /// </summary>
     public bool TelemetryOnly { get; set; }
 
-    /// <summary>Joint value published for the roof joints when the roof is open (millimetres of travel).</summary>
-    public double RoofOpenJointValue { get; set; } = 2400;
-
     /// <summary>Enable tracking after a slew (mounts usually do this themselves).</summary>
     public bool EnsureTrackingAfterSlew { get; set; } = true;
 
@@ -98,12 +95,32 @@ public class ObservatoryAgent : SiteAgent {
             Log(Level.Warn, "the site has no `sequencer` component; the sequencer's state has nowhere to go (add one to the site's assembly)");
         }
 
+        lastDeclaration = null;
+        await DeclareIfChangedAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Send the declaration when it differs from the last one sent: the wheel's filters and the camera's binning
+    /// modes are known only once those devices connect, which is often after the agent does.
+    /// </summary>
+    private async Task DeclareIfChangedAsync() {
         var declared = DeclaredEntities().ToList();
 
-        if (declared.Count > 0) {
-            await DeclareEntitiesAsync(declared).ConfigureAwait(false);
+        if (declared.Count == 0) {
+            return;
         }
+
+        var key = ProtocolJson.Encode(new EntitiesMsg { Entities = declared });
+
+        if (key == lastDeclaration) {
+            return;
+        }
+
+        lastDeclaration = key;
+        await DeclareEntitiesAsync(declared).ConfigureAwait(false);
     }
+
+    private string? lastDeclaration;
 
     /// <summary>
     /// What this agent tells the service about the bound entities beyond the library's declaration:
@@ -122,19 +139,37 @@ public class ObservatoryAgent : SiteAgent {
             yield return new Entity { Id = b.MountEntity, Kind = EntityKind.Component, Properties = props };
         }
 
-        if (b.CameraEntity == null && CameraEntity is { } fallback) {
-            // the assembly's imaging train ends on nothing: frames still need a camera entity to belong to
-            yield return new Entity {
-                Id = fallback,
-                Kind = EntityKind.Device,
-                Name = FallbackCameraDevice,
-                Properties = {
-                    PropertyInfo.Text(Channels.CameraState, new[] { Channels.CameraStateIdle, Channels.CameraStateReadingOut }, "idle | exposing <filter> | reading out"),
-                    PropertyInfo.Number(Channels.CameraExposureS, "s", "Length of the exposure in progress"),
-                    PropertyInfo.Number(Channels.CameraExposureRemainingS, "s", "Time left in the exposure"),
-                    PropertyInfo.Number(Channels.CameraTemperatureC, "C", "Sensor temperature"),
-                },
-            };
+        if (devices.Camera is { } cam) {
+            // the camera's binning modes and whether it reads out a part (v9): declared together, since a declaration
+            // replaces the last one whole; before the camera connects nothing is said and the library's list stands
+            var caps = cam.Capabilities;
+            var cameraProps = new List<PropertyInfo>();
+
+            if (caps.BinningModes.Count > 0) {
+                cameraProps.Add(PropertyInfo.Text(Channels.CameraBinning, caps.BinningValues, "The binning mode the sensor reads out in; the values are the modes the camera has"));
+                cameraProps.Add(PropertyInfo.Text(Channels.CameraRoi, caps.RoiValues, "The part of the sensor read out: full, or x,y,width,height in the sensor's own pixels"));
+            }
+
+            if (b.CameraEntity is { } bound) {
+                if (cameraProps.Count > 0) {
+                    yield return new Entity { Id = bound, Kind = EntityKind.Component, Properties = cameraProps };
+                }
+            } else if (CameraEntity is { } fallback) {
+                // the assembly's imaging train ends on nothing: frames still need a camera entity to belong to
+                var device = new Entity {
+                    Id = fallback,
+                    Kind = EntityKind.Device,
+                    Name = FallbackCameraDevice,
+                    Properties = {
+                        PropertyInfo.Text(Channels.CameraState, new[] { Channels.CameraStateIdle, Channels.CameraStateReadingOut }, "idle | exposing <filter> | reading out"),
+                        PropertyInfo.Number(Channels.CameraExposureS, "s", "Length of the exposure in progress"),
+                        PropertyInfo.Number(Channels.CameraExposureRemainingS, "s", "Time left in the exposure"),
+                        PropertyInfo.Number(Channels.CameraTemperatureC, "C", "Sensor temperature"),
+                    },
+                };
+                device.Properties.AddRange(cameraProps);
+                yield return device;
+            }
         }
 
         if (b.FilterWheelEntity != null && devices.FilterWheel is { } wheel) {
@@ -146,11 +181,16 @@ public class ObservatoryAgent : SiteAgent {
             yield return new Entity { Id = b.FocuserEntity, Kind = EntityKind.Component, Properties = { PropertyInfo.Number(Channels.Focus, "", "Focuser position").AsWritable() } };
         }
 
-        if (b.RoofEntity != null && devices.Roof != null) {
+        if (b.RoofEntity != null && devices.Roof is { } enclosure) {
+            // the enclosure (v10): what the driver can do decides what the service may set; the library says every
+            // state and following is writable, so a driver that cannot is said so explicitly
+            var r = enclosure.Read();
             var roof = new Entity { Id = b.RoofEntity, Kind = EntityKind.Component };
+            roof.Properties.Add(new PropertyInfo { Name = Channels.RoofState, Kind = PropertyKind.Text, Values = Channels.RoofStates.ToList(), Description = "Whether it is open to the sky; set open or closed to move it", Writable = enclosure.Connected && r.CanSetShutter });
 
-            foreach (var joint in b.RoofJoints) {
-                roof.Properties.Add(PropertyInfo.Number(joint, "mm", "Roof travel: 0 closes, the open value opens").AsWritable());
+            if (b.RoofAzimuthProperty is { } bearing) {
+                roof.Properties.Add(new PropertyInfo { Name = bearing, Kind = PropertyKind.Number, Unit = "deg", Description = "Bearing of the opening, 0 north, 90 east; set it to turn there, which stops following", Writable = enclosure.Connected && r.CanSetAzimuth });
+                roof.Properties.Add(new PropertyInfo { Name = Channels.EnclosureFollowing, Kind = PropertyKind.Bool, Description = "It follows the telescope; set to start or stop", Writable = enclosure.Connected && r.CanFollow });
             }
 
             yield return roof;
@@ -170,7 +210,8 @@ public class ObservatoryAgent : SiteAgent {
 
     // ---- telemetry --------------------------------------------------------------------------------
 
-    protected override Task<StateMsg?> StateAsync(CancellationToken cancellationToken) {
+    protected override async Task<StateMsg?> StateAsync(CancellationToken cancellationToken) {
+        await DeclareIfChangedAsync().ConfigureAwait(false);
         var b = Binding;
         var m = new StateMsg(Now());
         var mount = devices.Mount?.Read();
@@ -194,6 +235,11 @@ public class ObservatoryAgent : SiteAgent {
 
             if (cam.TemperatureC is { } t) {
                 m.Set(cameraEntity, Channels.CameraTemperatureC, t);
+            }
+
+            if (cam.BinX > 0 && cam.BinY > 0) {
+                m.Set(cameraEntity, Channels.CameraBinning, Channels.BinningMode(cam.BinX, cam.BinY));
+                m.Set(cameraEntity, Channels.CameraRoi, cam.Roi?.Text() ?? Channels.RoiFull);
             }
         }
 
@@ -224,22 +270,33 @@ public class ObservatoryAgent : SiteAgent {
         }
 
         if (b.RoofEntity != null && devices.Roof is { Connected: true } roof) {
-            var activity = roof.Read();
-            m.Set(b.RoofEntity, Channels.RoofState, activity switch {
-                RoofActivity.Open => Channels.RoofOpen,
-                RoofActivity.Opening => Channels.RoofOpening,
-                RoofActivity.Closing => Channels.RoofClosing,
-                RoofActivity.Closed => Channels.RoofClosed,
-                _ => Channels.RoofClosed,
-            });
+            // the state, never the joints that open it: the service poses the twin (v10)
+            var r = roof.Read();
+            m.Set(b.RoofEntity, Channels.RoofState, RoofStateOf(r.Activity));
 
-            foreach (var joint in b.RoofJoints) {
-                m.Set(b.RoofEntity, joint, activity == RoofActivity.Open ? options.RoofOpenJointValue : 0.0);
+            if (b.RoofAzimuthProperty is { } bearing) {
+                if (r.AzimuthDeg is { } az && !double.IsNaN(az)) {
+                    m.Set(b.RoofEntity, bearing, az);
+                }
+
+                m.Set(b.RoofEntity, Channels.EnclosureSlewing, r.Slewing);
+                m.Set(b.RoofEntity, Channels.EnclosureFollowing, r.Following);
+                m.Set(b.RoofEntity, Channels.EnclosureAtPark, r.AtPark);
+                m.Set(b.RoofEntity, Channels.EnclosureAtHome, r.AtHome);
             }
         }
 
-        return Task.FromResult<StateMsg?>(m.State.Count == 0 ? null : m);
+        return m.State.Count == 0 ? null : m;
     }
+
+    /// <summary>The enclosure's <c>state</c> word; a driver that does not know is <c>error</c>, not <c>closed</c>.</summary>
+    public static string RoofStateOf(RoofActivity activity) => activity switch {
+        RoofActivity.Open => Channels.RoofOpen,
+        RoofActivity.Opening => Channels.RoofOpening,
+        RoofActivity.Closing => Channels.RoofClosing,
+        RoofActivity.Closed => Channels.RoofClosed,
+        _ => Channels.RoofError,
+    };
 
     private void PublishMount(StateMsg m, SiteBinding b, MountReading mount) {
         var entity = b.MountEntity!;
@@ -410,7 +467,8 @@ public class ObservatoryAgent : SiteAgent {
                 var frame = frames[i];
                 await SelectFilterAsync(handle, frame.FilterFor(Binding.FilterWheelEntity), ct).ConfigureAwait(false);
                 await handle.ProgressAsync(done / total, $"exposing {frame.Filter} {frame.Seconds:0.#}s ({i + 1}/{frames.Count})").ConfigureAwait(false);
-                var request = new ExposureRequest(frame.Seconds, frame.Filter, task.Target.Name, task.Target.RaDeg, task.Target.DecDeg, task.Id, task.Name, i, frames.Count, handle.Attempt);
+                var (binning, roi) = await CheckCameraAsksAsync(handle, camera, frame.Binning, frame.Roi).ConfigureAwait(false);
+                var request = new ExposureRequest(frame.Seconds, frame.Filter, task.Target.Name, task.Target.RaDeg, task.Target.DecDeg, task.Id, task.Name, i, frames.Count, handle.Attempt, binning, roi, frame.Gain, frame.Offset);
                 await camera.ExposeAsync(request, ct).ConfigureAwait(false);
                 done += frame.Seconds;
                 taken++;
@@ -423,6 +481,30 @@ public class ObservatoryAgent : SiteAgent {
     }
 
     /// <summary>
+    /// The binning and part an exposure asks for, or null for what the camera cannot do (said once per task as an
+    /// event; the service refuses such requests at the door, so this only catches a camera that changed under it).
+    /// </summary>
+    public async Task<(int? Binning, Roi? Roi)> CheckCameraAsksAsync(TaskHandle handle, ICameraDevice camera, int? binning, Roi? roi) {
+        var caps = camera.Capabilities;
+
+        if (binning is { } n && (n < 1 || n > Channels.MaxBinning || (caps.BinningModes.Count > 0 && !caps.HasBinning(n)))) {
+            await handle.EventAsync($"the camera has no {n}×{n} binning; exposing as it stands", Level.Warn).ConfigureAwait(false);
+            binning = null;
+        }
+
+        if (roi is { } r) {
+            var why = !caps.CanSubSample ? "the camera reads out its whole frame only" : r.Check(caps.SensorWidth > 0 ? caps.SensorWidth : null, caps.SensorHeight > 0 ? caps.SensorHeight : null);
+
+            if (why != null) {
+                await handle.EventAsync($"{why}; exposing the whole frame", Level.Warn).ConfigureAwait(false);
+                roi = null;
+            }
+        }
+
+        return (binning, roi);
+    }
+
+    /// <summary>
     /// What a host that runs a claimed task itself has to do: the target, whether a slew is due (false when the mount
     /// already tracks within tolerance), and the exposures still to take with their slots, the service's `have`
     /// removed. The host executes these with its own instructions and reports through the handle.
@@ -432,7 +514,7 @@ public class ObservatoryAgent : SiteAgent {
         var mount = devices.Mount;
         var frames = task.Sequence.SelectMany(e => Enumerable.Repeat(e, Math.Max(0, e.Count))).ToList();
         var have = task.Have.Where(i => i >= 0 && i < frames.Count).ToHashSet();
-        var exposures = frames.Select((f, i) => new PlannedExposure(i, f.Seconds, f.FilterFor(Binding.FilterWheelEntity), f.Binning, f.Gain, f.Offset, f.ReadoutMode)).Where(p => !have.Contains(p.Index)).ToList();
+        var exposures = frames.Select((f, i) => new PlannedExposure(i, f.Seconds, f.FilterFor(Binding.FilterWheelEntity), f.Binning, f.Gain, f.Offset, f.ReadoutMode, f.Roi)).Where(p => !have.Contains(p.Index)).ToList();
         var reading = mount?.Read();
         var needsSlew = exposures.Count > 0 && (reading == null || AlreadyOn(reading, task.Target.RaDeg, task.Target.DecDeg) == null);
         var offArcmin = reading is { RightAscensionJ2000Deg: { } mra, DeclinationJ2000Deg: { } mdec } ? Astro.SeparationDeg(mra, mdec, task.Target.RaDeg, task.Target.DecDeg) * 60 : (double?)null;
@@ -527,7 +609,7 @@ public class ObservatoryAgent : SiteAgent {
             return;
         }
 
-        if (roof.Read() == RoofActivity.Open) {
+        if (roof.Read().Activity == RoofActivity.Open) {
             return;
         }
 
@@ -611,18 +693,49 @@ public class ObservatoryAgent : SiteAgent {
 
         if (entity == b.RoofEntity && b.RoofEntity != null) {
             if (devices.Roof is not { Connected: true } roof) {
-                return SetReply.Unbound("no roof is connected");
+                return SetReply.Unbound("no roof or dome is connected");
             }
 
-            var joint = b.RoofJoints.FirstOrDefault(values.ContainsKey);
+            var r = roof.Read();
 
-            if (joint == null) {
-                return SetReply.Unsupported("set the roof's travel joint; `state` is observed");
+            if (values.TryGetValue(Channels.RoofState, out var state) && state.AsText() is { } word) {
+                if (!r.CanSetShutter) {
+                    return SetReply.Unsupported("the driver cannot open or close it");
+                }
+
+                switch (word) {
+                    case Channels.RoofOpen:
+                        await roof.OpenAsync(cancellationToken).ConfigureAwait(false);
+                        break;
+                    case Channels.RoofClosed:
+                        await roof.CloseAsync(cancellationToken).ConfigureAwait(false);
+                        break;
+                    default:
+                        return SetReply.Unsupported("set `state` to open or closed");
+                }
+
+                return SetReply.Done(word == Channels.RoofOpen ? "open" : "closed", Channels.RoofState, RoofStateOf(roof.Read().Activity));
             }
 
-            var open = (values[joint].AsDouble() ?? 0) >= options.RoofOpenJointValue / 2;
-            await (open ? roof.OpenAsync(cancellationToken) : roof.CloseAsync(cancellationToken)).ConfigureAwait(false);
-            return SetReply.Done(open ? "roof open" : "roof closed", joint, open ? options.RoofOpenJointValue : 0.0);
+            if (b.RoofAzimuthProperty is { } bearing && values.TryGetValue(bearing, out var az) && az.AsDouble() is { } degrees) {
+                if (!r.CanSetAzimuth) {
+                    return SetReply.Unsupported("the driver cannot turn it");
+                }
+
+                await roof.SlewToAzimuthAsync(degrees, cancellationToken).ConfigureAwait(false);
+                return SetReply.Done($"turned to {degrees:0.#}°", bearing, roof.Read().AzimuthDeg ?? degrees);
+            }
+
+            if (b.RoofAzimuthProperty != null && values.TryGetValue(Channels.EnclosureFollowing, out var f) && f.AsBool() is { } follow) {
+                if (!r.CanFollow) {
+                    return SetReply.Unsupported("the driver cannot follow the telescope");
+                }
+
+                await roof.SetFollowingAsync(follow, cancellationToken).ConfigureAwait(false);
+                return SetReply.Done(follow ? "following" : "not following", Channels.EnclosureFollowing, roof.Read().Following);
+            }
+
+            return SetReply.Unsupported(b.RoofAzimuthProperty != null ? "set `state`, the bearing or `following`" : "set `state` to open or closed");
         }
 
         return SetReply.Unbound("this agent drives no device behind that entity");
@@ -810,7 +923,9 @@ public class ObservatoryAgent : SiteAgent {
 }
 
 /// <summary>One exposure a host has to take for a task: its slot, length and filter label (null: whatever is in place).</summary>
-public sealed record PlannedExposure(int Index, double Seconds, string? Filter, int? Binning = null, int? Gain = null, int? Offset = null, int? ReadoutMode = null);
+/// <param name="Binning">n for n×n (v9); null = as the camera stands.</param>
+/// <param name="Roi">The part of the sensor to read out (v9); null = the whole frame.</param>
+public sealed record PlannedExposure(int Index, double Seconds, string? Filter, int? Binning = null, int? Gain = null, int? Offset = null, int? ReadoutMode = null, Roi? Roi = null);
 
 /// <summary>A claimed task, laid out for a host that runs it with its own instructions. See <see cref="ObservatoryAgent.PlanTask"/>.</summary>
 public sealed record TaskPlan(string TaskId, string TaskName, string TargetName, double RaJ2000Deg, double DecJ2000Deg, bool NeedsSlew, int Attempt, int TotalFrames, int FramesHeld, IReadOnlyList<PlannedExposure> Exposures) {
@@ -840,7 +955,8 @@ public sealed record TaskPlan(string TaskId, string TaskName, string TargetName,
     /// <summary>
     /// Everything a host's own logic may branch on, by name: the task's free parameters plus the typed fields under
     /// fixed names (<c>guide</c> as <c>yes</c>/<c>no</c>, <c>dither_every</c>, <c>rotation_deg</c>, <c>task</c>,
-    /// <c>target</c>, <c>program</c>). Keys compare case-insensitively.
+    /// <c>target</c>, <c>program</c>, and <c>binning</c> / <c>roi</c> when the exposures agree). Keys compare
+    /// case-insensitively.
     /// </summary>
     public IReadOnlyDictionary<string, string> Parameters { get; init; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -870,6 +986,19 @@ public sealed record TaskPlan(string TaskId, string TaskName, string TargetName,
 
         if (task.Program != null) {
             p["program"] = task.Program.Format;
+        }
+
+        // per-exposure asks become task parameters when the task's exposures agree on them
+        var binnings = task.Sequence.Select(e => e.Binning).Where(b => b != null).Distinct().ToList();
+
+        if (binnings.Count == 1) {
+            p["binning"] = binnings[0]!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        var rois = task.Sequence.Select(e => e.Roi).Where(r => r != null).Distinct().ToList();
+
+        if (rois.Count == 1) {
+            p["roi"] = rois[0]!.Text();
         }
 
         return p;
