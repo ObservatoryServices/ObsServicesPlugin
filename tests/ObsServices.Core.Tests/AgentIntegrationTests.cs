@@ -118,7 +118,7 @@ public class AgentIntegrationTests {
             var tokenResponse = await ServerFixture.PostAsync($"/api/sites/{siteId}/agent-tokens", new { label = "nunit agent" });
             var token = tokenResponse["token"]!.GetValue<string>();
 
-            var agent = TestAgent.Create(ServerFixture.BaseUrl!, siteId, token, Lat, Lon);
+            var agent = TestAgent.Create(ServerFixture.BaseUrl!, siteId, token, Lat, Lon, new ObservatoryAgentOptions { OpenEnclosureForTasks = true });
             agent.StateInterval = TimeSpan.FromMilliseconds(200);
             using var runCts = new CancellationTokenSource();
             var runner = agent.RunAsync(runCts.Token);
@@ -442,6 +442,12 @@ public class AgentIntegrationTests {
                 Assert.That(agent.FinishedTask(full.Id)?.Status, Is.EqualTo(ObservationStatus.Completed));
                 Assert.That(agent.Camera.Exposures.Any(e => e.TaskId == full.Id), Is.False);
                 Assert.That(agent.Mount.Calls.Count(c => c.StartsWith("slew")), Is.EqualTo(slews), "no slew for a task with nothing left to take");
+
+                // the roof was closed throughout: a task does not open it unless asked to (a closed dome is often deliberate), and it said so
+                Assert.That(agent.Roof.Calls, Does.Not.Contain("open"));
+                Assert.That(agent.Roof.Read().Activity, Is.EqualTo(RoofActivity.Closed));
+                var events = (await ServerFixture.GetAsync($"/api/sites/{siteId}/state"))["events"]!.AsArray().Select(e => e!["message"]!.GetValue<string>()).ToList();
+                Assert.That(events.Any(m => m.Contains("the enclosure is closed; exposing anyway")), Is.True, string.Join(" | ", events));
             } finally {
                 agent.Stop();
                 runCts.Cancel();

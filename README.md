@@ -197,6 +197,11 @@ a future version; the service does not send them.
 
 ## Enclosures (protocol v10)
 
+A task does **not** open the enclosure. A closed dome is often deliberate (a test, a dark run), so in agent mode a task
+under a closed enclosure runs and says so in an event; open it from the service with a `set` or the open command, or
+turn on **Open the dome for tasks** in the Control section to have the agent open it first. In sequencer mode the
+sequence decides, as for everything else.
+
 What stands between the telescope and the sky is one thing to the service, whatever it is built like: the welcome's
 manifest names the site's **enclosures**, each with the joints that open it and, for a dome, the property that is its
 bearing. The plugin binds N.I.N.A.'s dome to the first one by role (a roll-off roof driver is a dome with a shutter

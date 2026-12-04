@@ -154,6 +154,20 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         set { Settings.AutoConnect = value; Raise(); }
     }
 
+    /// <summary>Live: the running agent follows the switch.</summary>
+    public bool OpenRoofForTasks {
+        get => Settings.OpenRoofForTasks;
+        set {
+            Settings.OpenRoofForTasks = value;
+
+            if (agentOptions != null) {
+                agentOptions.OpenEnclosureForTasks = value;
+            }
+
+            Raise();
+        }
+    }
+
     /// <summary>Takes effect immediately, also on a running agent.</summary>
     public bool TelemetryOnly {
         get => Settings.TelemetryOnly;
@@ -605,6 +619,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
                 SequencerKey = string.IsNullOrWhiteSpace(Settings.Sequencer) ? null : Settings.Sequencer,
                 SlewToleranceArcmin = Settings.SameTargetArcmin,
                 TelemetryOnly = Settings.TelemetryOnly,
+                OpenEnclosureForTasks = Settings.OpenRoofForTasks,
             };
 
             if (sequencerHost != null) {
@@ -754,7 +769,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         Settings = new Settings(profiles, Guid.Parse(Identifier));
         Raise(nameof(Settings));
 
-        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(StateIntervalSeconds), nameof(SameTargetArcmin), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect), nameof(ShipLogs), nameof(ShipNinaLog), nameof(LogLevelSent), nameof(LogDirectory), nameof(LogStatus) }) {
+        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(OpenRoofForTasks), nameof(StateIntervalSeconds), nameof(SameTargetArcmin), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect), nameof(ShipLogs), nameof(ShipNinaLog), nameof(LogLevelSent), nameof(LogDirectory), nameof(LogStatus) }) {
             Raise(name);
         }
 
