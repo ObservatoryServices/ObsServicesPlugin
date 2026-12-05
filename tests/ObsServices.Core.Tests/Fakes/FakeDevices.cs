@@ -166,7 +166,50 @@ public sealed class FakeCamera : ICameraDevice {
 
     public bool CanSubSample { get; set; } = true;
 
-    public CameraCapabilities Capabilities => Connected ? new CameraCapabilities(BinningModes, CanSubSample, Width, Height) : CameraCapabilities.Unknown;
+    public CameraCapabilities Capabilities => Connected ? new CameraCapabilities(BinningModes, CanSubSample, Width, Height, HasCooler && CanSetCooler) : CameraCapabilities.Unknown;
+
+    /// <summary>A cooled camera; false = none, nothing reported of it.</summary>
+    public bool HasCooler { get; set; } = true;
+
+    /// <summary>The driver takes a temperature to hold.</summary>
+    public bool CanSetCooler { get; set; } = true;
+
+    public CoolerActivity Cooler { get; private set; } = CoolerActivity.On;
+
+    public double CoolerSetpointC { get; private set; } = -10.0;
+
+    /// <summary>What was asked of the cooler, in order.</summary>
+    public List<string> CoolerCalls { get; } = new();
+
+    /// <summary>The warm-up ends: the cooler is off.</summary>
+    public void FinishWarming() {
+        lock (gate) {
+            if (Cooler == CoolerActivity.Warming) {
+                Cooler = CoolerActivity.Off;
+            }
+        }
+    }
+
+    public Task<double> SetCoolerSetpointAsync(double celsius, CancellationToken ct) {
+        lock (gate) {
+            CoolerCalls.Add($"setpoint {celsius:0.#}");
+            CoolerSetpointC = celsius;
+            return Task.FromResult(CoolerSetpointC);
+        }
+    }
+
+    public Task<CoolerActivity> SetCoolerAsync(CoolerActivity to, CancellationToken ct) {
+        lock (gate) {
+            CoolerCalls.Add(to.ToString().ToLowerInvariant());
+
+            // (warming a cooler that is off is nothing to do: it stays off)
+            if (!(to == CoolerActivity.Warming && Cooler == CoolerActivity.Off)) {
+                Cooler = to;
+            }
+
+            return Task.FromResult(Cooler);
+        }
+    }
 
     /// <summary>What the camera is set to: the last exposure's asks, as a real camera keeps them.</summary>
     private int bin = 1;
@@ -216,7 +259,8 @@ public sealed class FakeCamera : ICameraDevice {
             }
 
             var remaining = activity == CameraActivity.Exposing ? Math.Max(0, (exposureEnd - DateTime.UtcNow).TotalSeconds / clock.TimeScale) : 0;
-            return new CameraReading(true, activity, -10.0, activity == CameraActivity.Exposing ? exposure : 0, remaining, bin, bin, roi);
+            var cooler = HasCooler ? new CoolerReading(Cooler, CoolerSetpointC, Cooler == CoolerActivity.On ? 35.0 : Cooler == CoolerActivity.Warming ? 10.0 : 0.0) : null;
+            return new CameraReading(true, activity, -10.0, activity == CameraActivity.Exposing ? exposure : 0, remaining, bin, bin, roi, cooler);
         }
     }
 

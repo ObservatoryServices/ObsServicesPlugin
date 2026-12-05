@@ -78,8 +78,12 @@ public class SiteBindingTests {
 /// <summary>Telemetry mapping through a bound agent with fake devices, read back through the protocol.</summary>
 public class ObservatoryAgentStateTests {
     private sealed class Probe : ObservatoryAgent {
-        public Probe(IDeviceSet devices) : base("http://localhost:1", "site", "tca_x", devices) {
+        public Probe(IDeviceSet devices, ObservatoryAgentOptions? options = null) : base("http://localhost:1", "site", "tca_x", devices, options) {
         }
+
+        public Task<SetReply> Set(string entity, Dictionary<string, Value> values) => (Task<SetReply>)typeof(ObservatoryAgent).GetMethod("OnSetAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { "r1", entity, values, CancellationToken.None })!;
+
+        public Task<CommandReply> Command(string kind, string id = "c1") => (Task<CommandReply>)typeof(ObservatoryAgent).GetMethod("OnCommandAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { new Command { Id = id, Kind = kind }, CancellationToken.None })!;
 
         public Task Bind(Manifest m) => (Task)typeof(ObservatoryAgent).GetMethod("OnManifestAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { m, CancellationToken.None })!;
 
@@ -174,6 +178,146 @@ public class ObservatoryAgentStateTests {
         Assert.That(binned.State["cam"][Channels.CameraBinning].AsText(), Is.EqualTo("2x2"));
         Assert.That(binned.State["cam"][Channels.CameraRoi].AsText(), Is.EqualTo("8,8,48,32"));
         Assert.That(camera.Frames, Is.Empty, "no sink, no frame");
+    }
+
+    private static Manifest CameraSite() => new() {
+        Entities = {
+            new Entity { Id = "shed", Kind = EntityKind.Component, Instance = "shed", Properties = { new PropertyInfo { Name = "roof", Joint = "roof" } } },
+            new Entity { Id = "m", Kind = EntityKind.Component, Instance = "mount", Properties = { new PropertyInfo { Name = "ra", Joint = "ra" }, new PropertyInfo { Name = "dec", Joint = "dec" } } },
+            new Entity { Id = "cam", Kind = EntityKind.Component, Instance = "cam", Parent = "m" },
+        },
+        Instruments = { new InstrumentInfo { Id = "m", Mount = "m", Camera = "cam" } },
+        Enclosures = { new EnclosureInfo { Entity = "shed", Opening = { new OpeningInfo { Joint = "roof", Closed = 0, Open = 2400 } } } },
+    };
+
+    /// <summary>A camera's cooler: reported, declared settable where the driver takes a temperature, and set by `cooler` and `cooler_setpoint_c`.</summary>
+    [Test]
+    public async Task ACoolerIsReportedDeclaredAndSet() {
+        var clock = new FakeClock();
+        var camera = new FakeCamera(clock);
+        var agent = new Probe(new DeviceSet { Mount = new FakeMount(clock, 37.8, -122.3), Camera = camera });
+        await agent.Bind(CameraSite());
+
+        var cam = agent.Declared().Single(e => e.Id == "cam");
+        Assert.That(cam.Property(Channels.CameraCooler)!.Values, Is.EqualTo(new[] { "off", "on", "warming" }));
+        Assert.That((cam.Property(Channels.CameraCooler)!.Writable, cam.Property(Channels.CameraCoolerSetpointC)!.Writable), Is.EqualTo(((bool?)true, (bool?)true)));
+        Assert.That(cam.Property(Channels.CameraCoolerPowerPct)!.Writable, Is.Null, "power is read only");
+        Assert.That(cam.Properties.Any(p => p.Name == Channels.CameraTemperatureC && p.Writable == true), Is.False, "what the sensor measures is never set");
+
+        var s = (await agent.Sample())!;
+        Assert.That((s.State["cam"][Channels.CameraCooler].AsText(), s.State["cam"][Channels.CameraCoolerSetpointC].AsDouble(), s.State["cam"][Channels.CameraCoolerPowerPct].AsDouble()), Is.EqualTo(("on", (double?)-10.0, (double?)35.0)));
+
+        // the temperature to hold, and what the cooler should do; both in one set, the temperature first
+        var held = await agent.Set("cam", new() { [Channels.CameraCoolerSetpointC] = -20.0 });
+        Assert.That((held.Status, held.Observed![Channels.CameraCoolerSetpointC].AsDouble(), camera.CoolerSetpointC), Is.EqualTo((SetStatus.Done, (double?)-20.0, -20.0)));
+        var off = await agent.Set("cam", new() { [Channels.CameraCooler] = "off" });
+        Assert.That((off.Status, off.Observed![Channels.CameraCooler].AsText(), camera.Cooler), Is.EqualTo((SetStatus.Done, "off", CoolerActivity.Off)));
+        Assert.That(camera.CoolerSetpointC, Is.EqualTo(-20.0), "the setpoint is kept while the cooler is off");
+        var still = await agent.Set("cam", new() { [Channels.CameraCooler] = "warming" });
+        Assert.That((still.Status, still.Observed![Channels.CameraCooler].AsText()), Is.EqualTo((SetStatus.Done, "off")), "warming a cooler that is off is nothing to do");
+        camera.CoolerCalls.Clear();
+        var both = await agent.Set("cam", new() { [Channels.CameraCooler] = "on", [Channels.CameraCoolerSetpointC] = -5.0 });
+        Assert.That((both.Status, both.Observed![Channels.CameraCooler].AsText(), both.Observed![Channels.CameraCoolerSetpointC].AsDouble()), Is.EqualTo((SetStatus.Done, "on", (double?)-5.0)));
+        Assert.That(camera.CoolerCalls, Is.EqualTo(new[] { "setpoint -5", "on" }));
+
+        // warming is answered at once and reported while it runs; when it ends the cooler is off
+        var warming = await agent.Set("cam", new() { [Channels.CameraCooler] = "warming" });
+        Assert.That((warming.Status, warming.Observed![Channels.CameraCooler].AsText()), Is.EqualTo((SetStatus.Done, "warming")));
+        Assert.That((await agent.Sample())!.State["cam"][Channels.CameraCooler].AsText(), Is.EqualTo("warming"));
+        camera.FinishWarming();
+        Assert.That((await agent.Sample())!.State["cam"][Channels.CameraCooler].AsText(), Is.EqualTo("off"));
+
+        // what is not a cooler's
+        Assert.That((await agent.Set("cam", new() { [Channels.CameraCooler] = "frozen" })).Status, Is.EqualTo(SetStatus.Rejected));
+        Assert.That((await agent.Set("cam", new() { [Channels.CameraCoolerSetpointC] = "cold" })).Status, Is.EqualTo(SetStatus.Rejected));
+        Assert.That((await agent.Set("cam", new() { [Channels.CameraTemperatureC] = -20.0 })).Status, Is.EqualTo(SetStatus.Unsupported), "the measured temperature is never set");
+
+        // a driver that takes no temperature: said so, and a set is unsupported
+        camera.CanSetCooler = false;
+        cam = agent.Declared().Single(e => e.Id == "cam");
+        Assert.That((cam.Property(Channels.CameraCooler)!.Writable, cam.Property(Channels.CameraCoolerSetpointC)!.Writable), Is.EqualTo(((bool?)false, (bool?)false)), "the library's word is overridden");
+        Assert.That((await agent.Set("cam", new() { [Channels.CameraCooler] = "on" })).Status, Is.EqualTo(SetStatus.Unsupported));
+
+        // no cooler at all: nothing reported
+        camera.HasCooler = false;
+        Assert.That((await agent.Sample())!.State["cam"].ContainsKey(Channels.CameraCooler), Is.False);
+        Assert.That(agent.Declared().Single(e => e.Id == "cam").Properties.Any(p => p.Name == Channels.CameraCoolerPowerPct), Is.False);
+
+        camera.Connected = false;
+        Assert.That((await agent.Set("cam", new() { [Channels.CameraCooler] = "on" })).Status, Is.EqualTo(SetStatus.Unbound));
+    }
+
+    /// <summary>A set that moves something is done at once when it is quick, and accepted with done to follow when it is not.</summary>
+    [Test]
+    public async Task ASlowSetIsAcceptedRatherThanWaitedOn() {
+        var clock = new FakeClock { TimeScale = 0.01 };
+        var roof = new FakeRoof(clock);
+        var options = new ObservatoryAgentOptions();
+        var agent = new Probe(new DeviceSet { Mount = new FakeMount(clock, 37.8, -122.3), Roof = roof }, options);
+        await agent.Bind(CameraSite());
+
+        var quick = await agent.Set("shed", new() { [Channels.RoofState] = "open" });
+        Assert.That((quick.Status, roof.Read().Activity), Is.EqualTo((SetStatus.Done, RoofActivity.Open)));
+
+        options.SetGrace = TimeSpan.FromMilliseconds(20);
+        roof.TravelSeconds = 50;
+        var slow = await agent.Set("shed", new() { [Channels.RoofState] = "closed" });
+        Assert.That((slow.Status, slow.Message, roof.Read().Activity), Is.EqualTo((SetStatus.Accepted, "closing", RoofActivity.Closing)), "answered before the service gives up on it");
+        await Task.Delay(700);
+        Assert.That(roof.Read().Activity, Is.EqualTo(RoofActivity.Closed), "and carried out all the same");
+    }
+
+    /// <summary>Commands are accepted and done when what they asked for is so; a later one that contradicts cuts the earlier short.</summary>
+    [Test]
+    public async Task CommandsAreDoneWhenCarriedOutAndCutShortByALaterOne() {
+        var clock = new FakeClock { TimeScale = 0.01 };
+        var roof = new FakeRoof(clock);
+        var mount = new FakeMount(clock, 37.8, -122.3);
+        var options = new ObservatoryAgentOptions();
+        var agent = new Probe(new DeviceSet { Mount = mount, Roof = roof }, options);
+        await agent.Bind(CameraSite());
+
+        var open = await agent.Command(CommandKinds.OpenRoof);
+        Assert.That((open.Message, open.Until != null), Is.EqualTo(("opening", true)), "taken, and on its way");
+        Assert.That(await open.Until!, Is.EqualTo("open"));
+        Assert.That(roof.Read().Activity, Is.EqualTo(RoofActivity.Open));
+
+        // a close while it opens: the open ends superseded, the close is done
+        await (await agent.Command(CommandKinds.CloseRoof)).Until!;
+        roof.TravelSeconds = 100;
+        var cut = await agent.Command(CommandKinds.OpenRoof, "c2");
+        await Task.Delay(50);
+        roof.TravelSeconds = 20;
+        var close = await agent.Command(CommandKinds.CloseRoof, "c3");
+        Assert.That(async () => await cut.Until!, Throws.TypeOf<CommandSupersededException>().With.Message.Contains("close_roof"));
+        Assert.That(await close.Until!, Is.EqualTo("closed"));
+
+        // a stop is done at once and cuts a park short
+        await mount.UnparkAsync(default);
+        clock.TimeScale = 1;
+        var park = await agent.Command(CommandKinds.Park, "c4");
+        var stop = await agent.Command(CommandKinds.Stop, "c5");
+        Assert.That((stop.Message, stop.Until), Is.EqualTo(("stopped", (Task<string?>?)null)));
+        Assert.That(async () => await park.Until!, Throws.TypeOf<CommandSupersededException>());
+        clock.TimeScale = 0.01;
+
+        // safe: parked and closed, or what was left alone said
+        await roof.OpenAsync(default);
+        Assert.That(await (await agent.Command(CommandKinds.Safe, "c6")).Until!, Is.EqualTo("parked and closed"));
+        Assert.That((mount.Read().State, roof.Read().Activity), Is.EqualTo((MountState.Parked, RoofActivity.Closed)));
+        options.CloseRoofOnSafe = false;
+        await roof.OpenAsync(default);
+        Assert.That(await (await agent.Command(CommandKinds.Safe, "c7")).Until!, Is.EqualTo("parked; the enclosure is left as it is"));
+        Assert.That(roof.Read().Activity, Is.EqualTo(RoofActivity.Open));
+
+        // a shutter that faults is a refusal with what it reports
+        roof.Fault = true;
+        Assert.That(async () => await (await agent.Command(CommandKinds.CloseRoof, "c8")).Until!, Throws.InvalidOperationException.With.Message.Contains("error"));
+        roof.Fault = false;
+
+        Assert.That(async () => await agent.Command("set_time_scale", "c9"), Throws.TypeOf<NotSupportedException>());
+        options.TelemetryOnly = true;
+        Assert.That(async () => await agent.Command(CommandKinds.Park, "c10"), Throws.InvalidOperationException.With.Message.Contains("telemetry-only"));
     }
 
     [Test]

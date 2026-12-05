@@ -168,10 +168,15 @@ public class AgentIntegrationTests {
                 Assert.That(state["events"]!.AsArray().Select(e => e!["message"]!.GetValue<string>()), Does.Contain("roof open"));
 
                 // commands round-trip through the ack path
+                // a command has a record: accepted when the agent takes it, done when the mount is parked, and the
+                // state that shows it is there by then
                 var cmd = await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "park" });
                 Assert.That(cmd["command_id"], Is.Not.Null);
-                state = await WaitForState(siteId, s => s["latest"]![Channels.Channel(mount, Channels.MountMode)]?.GetValue<string>() == Channels.MountModeParked, TimeSpan.FromSeconds(5));
-                Assert.That(state["latest"]![Channels.Channel(mount, Channels.MountMode)]!.GetValue<string>(), Is.EqualTo(Channels.MountModeParked));
+                var parked = await WaitForCommand(siteId, cmd["command_id"]!.GetValue<string>(), TimeSpan.FromSeconds(10));
+                Assert.That((parked["status"]!.GetValue<string>(), parked["message"]?.GetValue<string>()), Is.EqualTo(("done", "parked")), parked.ToJsonString());
+                state = await ServerFixture.GetAsync($"/api/sites/{siteId}/state");
+                Assert.That(state["latest"]![Channels.Channel(mount, Channels.MountMode)]!.GetValue<string>(), Is.EqualTo(Channels.MountModeParked), "done never arrives ahead of the values that show it");
+                Assert.That(state["events"]!.AsArray().Select(e => e!["message"]!.GetValue<string>()).Any(m => m.Contains(cmd["command_id"]!.GetValue<string>()) && m.Contains("Accepted")), Is.True, "it was accepted first");
 
                 // the agent annotated the wheel's carousel and what it can set; the service merged it into the manifest
                 var entities = await ServerFixture.GetAsync($"/api/sites/{siteId}/entities");
@@ -214,12 +219,29 @@ public class AgentIntegrationTests {
                 Assert.That(state["latest"]![Channels.Channel(shed, "roof")]!.GetValue<double>(), Is.EqualTo(agent.Manifest.Enclosure(shed)!.Opening[0].Open), "the service posed the roof at its open value from the state alone");
 
                 // an unsupported command is acked as such, not dropped
-                await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "set_time_scale", factor = 10 });
-                state = await WaitForState(siteId, s => s["events"]!.AsArray().Any(e => e!["message"]!.GetValue<string>().Contains("not supported")), TimeSpan.FromSeconds(5));
+                cmd = await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "set_time_scale", factor = 10 });
+                var unsupported = await WaitForCommand(siteId, cmd["command_id"]!.GetValue<string>(), TimeSpan.FromSeconds(5));
+                Assert.That(unsupported["status"]!.GetValue<string>(), Is.EqualTo("unsupported"), unsupported.ToJsonString());
+                Assert.That(unsupported["message"]!.GetValue<string>(), Does.Contain("not supported"));
 
                 // a failing command is acked with its reason: the roof is already open, closing it works, opening a closed one works
-                await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "close_roof" });
-                state = await WaitForState(siteId, s => s["latest"]![Channels.Channel(shed, Channels.RoofState)]?.GetValue<string>() == Channels.RoofClosed, TimeSpan.FromSeconds(5));
+                cmd = await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "close_roof" });
+                var closed = await WaitForCommand(siteId, cmd["command_id"]!.GetValue<string>(), TimeSpan.FromSeconds(10));
+                Assert.That((closed["status"]!.GetValue<string>(), closed["message"]?.GetValue<string>()), Is.EqualTo(("done", "closed")), closed.ToJsonString());
+                state = await ServerFixture.GetAsync($"/api/sites/{siteId}/state");
+                Assert.That(state["latest"]![Channels.Channel(shed, Channels.RoofState)]!.GetValue<string>(), Is.EqualTo(Channels.RoofClosed));
+
+                // a close while the roof opens cuts the open short: it ends superseded, the close is done
+                agent.Roof.TravelSeconds = 400;
+                var opening = await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "open_roof" });
+                await WaitFor(() => ServerFixture.GetAsync($"/api/sites/{siteId}/commands/{opening["command_id"]!.GetValue<string>()}"), r => r["status"]!.GetValue<string>() != "pending", TimeSpan.FromSeconds(5));
+                agent.Roof.TravelSeconds = 20;
+                cmd = await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "close_roof" });
+                var cut = await WaitForCommand(siteId, opening["command_id"]!.GetValue<string>(), TimeSpan.FromSeconds(10));
+                Assert.That(cut["status"]!.GetValue<string>(), Is.EqualTo("superseded"), cut.ToJsonString());
+                closed = await WaitForCommand(siteId, cmd["command_id"]!.GetValue<string>(), TimeSpan.FromSeconds(10));
+                Assert.That(closed["status"]!.GetValue<string>(), Is.EqualTo("done"), closed.ToJsonString());
+                Assert.That(agent.Roof.Read().Activity, Is.EqualTo(RoofActivity.Closed));
 
                 // cancelling a long task stops it (real-time exposures from here on)
                 agent.Clock.TimeScale = 1.0;
@@ -238,9 +260,13 @@ public class AgentIntegrationTests {
                 Assert.That(agent.Camera.Read().Activity, Is.EqualTo(CameraActivity.Idle), "the exposure in progress was aborted");
 
                 // safe: park and close the roof
-                await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "safe" });
+                await agent.Roof.OpenAsync(default);
+                cmd = await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "safe" });
                 agent.Clock.TimeScale = 0.01;
-                state = await WaitForState(siteId, s => s["latest"]![Channels.Channel(mount, Channels.MountMode)]?.GetValue<string>() == Channels.MountModeParked && s["latest"]![Channels.Channel(shed, Channels.RoofState)]?.GetValue<string>() == Channels.RoofClosed, TimeSpan.FromSeconds(10));
+                var safe = await WaitForCommand(siteId, cmd["command_id"]!.GetValue<string>(), TimeSpan.FromSeconds(15));
+                Assert.That((safe["status"]!.GetValue<string>(), safe["message"]?.GetValue<string>()), Is.EqualTo(("done", "parked and closed")), safe.ToJsonString());
+                state = await ServerFixture.GetAsync($"/api/sites/{siteId}/state");
+                Assert.That((state["latest"]![Channels.Channel(mount, Channels.MountMode)]!.GetValue<string>(), state["latest"]![Channels.Channel(shed, Channels.RoofState)]!.GetValue<string>()), Is.EqualTo((Channels.MountModeParked, Channels.RoofClosed)));
             } finally {
                 agent.Stop();
                 runCts.Cancel();
@@ -294,8 +320,10 @@ public class AgentIntegrationTests {
                 Assert.That(agent.Camera.Exposures, Is.Empty);
 
                 // a command is refused in its ack, which the service records as an event
-                await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "park" });
-                await WaitForState(siteId, s => s["events"]!.AsArray().Any(e => e!["message"]!.GetValue<string>().Contains("telemetry-only")), TimeSpan.FromSeconds(5));
+                var refusedCmd = await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "park" });
+                var refusal = await WaitForCommand(siteId, refusedCmd["command_id"]!.GetValue<string>(), TimeSpan.FromSeconds(5));
+                Assert.That(refusal["status"]!.GetValue<string>(), Is.EqualTo("rejected"), refusal.ToJsonString());
+                Assert.That(refusal["message"]!.GetValue<string>(), Does.Contain("telemetry-only"));
                 Assert.That(agent.Mount.Calls, Is.Empty);
 
                 // the switch is live: turning it off makes the next command go through
@@ -466,6 +494,35 @@ public class AgentIntegrationTests {
 
     private static string Status(JsonNode state, string taskId) =>
         state["tasks"]!.AsArray().FirstOrDefault(t => t!["task"]!["id"]!.GetValue<string>() == taskId)?["status"]?.GetValue<string>() ?? "unknown";
+
+    /// <summary>A command's record once it is over (or as it stands when the wait runs out).</summary>
+    private static async Task<JsonNode> WaitForCommand(string siteId, string commandId, TimeSpan timeout) {
+        var deadline = DateTime.UtcNow + timeout;
+
+        while (true) {
+            var rec = await ServerFixture.GetAsync($"/api/sites/{siteId}/commands/{commandId}");
+
+            if (rec["status"]!.GetValue<string>() is not ("pending" or "accepted") || DateTime.UtcNow > deadline) {
+                return rec;
+            }
+
+            await Task.Delay(100);
+        }
+    }
+
+    private static async Task<JsonNode> WaitFor(Func<Task<JsonNode>> read, Func<JsonNode, bool> until, TimeSpan timeout) {
+        var deadline = DateTime.UtcNow + timeout;
+
+        while (true) {
+            var value = await read();
+
+            if (until(value) || DateTime.UtcNow > deadline) {
+                return value;
+            }
+
+            await Task.Delay(100);
+        }
+    }
 
     private static async Task<JsonNode> WaitForSet(string siteId, string requestId, TimeSpan timeout) {
         var deadline = DateTime.UtcNow + timeout;

@@ -205,6 +205,34 @@ open it: the service poses the twin from the state, so the old "roof open joint"
 `following` starts or stops it; each is declared writable only where N.I.N.A.'s driver says it can
 (`CanSetShutter`, `CanSetAzimuth`, following). The telemetry-only switch refuses every set as before.
 
+## Commands, slow sets and the camera's cooler
+
+The service keeps a **record of every command** (stop, park, unpark, open roof, close roof, safe) and gives up on one
+it hears nothing of in ten seconds, so the agent answers each with how far it got: `stop` is `done` at once; the
+others are `accepted` when taken and `done` when what they asked for is so (the mount reads parked, the enclosure
+reads open or closed; for `safe`, parked and closed). The devices' state is sent just ahead of every `done`, so the
+service never hears "done" before the values that show it. A command still on its way that a later one contradicts
+(a close while opening, a stop while parking) is cancelled and ends `superseded`. A kind the agent does not do is
+`unsupported`; a failure, a fault the device reports afterwards, or telemetry-only mode is `rejected` with the
+reason. With **Close the roof on safe** off, `safe` is done as "parked; the enclosure is left as it is". The service
+also gives up on a command that is accepted and not done in three minutes: a dome slower than that reads `timeout`
+there although it finishes.
+
+**Sets that move something** (a filter, the focuser, the enclosure's state or bearing, parking through `mode`) are
+answered `done` when the move ends within two seconds and `accepted`, with `done` to follow, when it does not, for
+the same reason.
+
+**The cooler** (no protocol change: properties, set through `set`). A cooled camera reports `cooler` (`off`, `on`,
+`warming`), `cooler_setpoint_c` and `cooler_power_pct`, and declares the first two settable when N.I.N.A.'s driver
+takes a temperature (`CanSetTemperature`); a camera that does not says so, and a set of them is `unsupported`. A set
+of the cooler has nothing to do with an exposure: it is carried out while a task runs and touches nothing of it.
+`cooler_setpoint_c` and `cooler` = `on` or `off` are written straight to the driver, as N.I.N.A.'s camera panel
+does (no ramp). `cooler` = `warming` runs N.I.N.A.'s own warm-up over the profile's warming time (ten minutes when
+the profile says none), is answered at once, and the cooler reads `off` when it ends; while it runs the setpoint
+reported is the one held before, and the driver is given it back afterwards so `on` returns to it. Setting on or off
+ends a warm-up. A warm-up started from N.I.N.A.'s own camera panel cannot be seen by a plugin and reads `on` until
+the cooler switches off. `temperature_c` is what the sensor measures and is never set.
+
 ## Logs (protocol v8)
 
 With *Ship logs* ticked (the default), the plugin's log lines go to the service, where they sit on one timeline
