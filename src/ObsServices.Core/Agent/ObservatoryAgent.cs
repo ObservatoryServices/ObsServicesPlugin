@@ -6,11 +6,8 @@ namespace ObsServices.Core.Agent;
 
 /// <summary>Settings of the generic agent. Read on use, so a host may change them while the agent runs.</summary>
 public sealed class ObservatoryAgentOptions {
-    /// <summary>Instrument to drive: id, name or mount instance name. Null means the site's first.</summary>
-    public string? InstrumentKey { get; set; }
-
-    /// <summary>The site's <c>sequencer</c> instance to publish to (id, instance or name). Null means the first.</summary>
-    public string? SequencerKey { get; set; }
+    /// <summary>How long an outlet that is cycled stays off before it is switched on again.</summary>
+    public TimeSpan CycleOff { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// Publish state but never act: tasks are reported back as <c>skipped</c> and commands are
@@ -61,7 +58,7 @@ public class ObservatoryAgent : SiteAgent {
     public ObservatoryAgent(string baseUrl, string siteId, string token, IDeviceSet devices, ObservatoryAgentOptions? options = null) : base(baseUrl, siteId, token) {
         this.devices = devices;
         this.options = options ?? new ObservatoryAgentOptions();
-        Capabilities.AddRange(new[] { "mount", "camera", "roof" });
+        Capabilities.AddRange(new[] { "mount", "camera", "roof", Endpoint.Capability });
 
         if (devices.Sequencer != null) {
             Capabilities.AddRange(devices.Sequencer.Formats.Select(ProgramRef.Capability));
@@ -90,7 +87,7 @@ public class ObservatoryAgent : SiteAgent {
     /// The entity the camera publishes to and frames are announced from: the instrument's sensor, or a
     /// device entity of the agent's own when the assembly has none there. Null without a camera device.
     /// </summary>
-    public string? CameraEntity => Binding.CameraEntity ?? (devices.Camera != null && Binding.MountEntity != null ? DeviceId(FallbackCameraDevice) : null);
+    public string? CameraEntity => Binding.CameraEntity ?? (devices.Camera != null ? DeviceId(FallbackCameraDevice) : null);
 
     /// <summary>The J2000 target the mount was last asked to point at, for the aim reticle.</summary>
     public (double Ra, double Dec)? CurrentTarget {
@@ -99,19 +96,206 @@ public class ObservatoryAgent : SiteAgent {
     }
 
     protected override async Task OnManifestAsync(Manifest manifest, CancellationToken cancellationToken) {
-        Binding = SiteBinding.FromManifest(manifest, options.InstrumentKey, options.SequencerKey);
-
-        if (Binding.MountEntity == null) {
-            Log(Level.Warn, options.InstrumentKey == null ? "the site has no instrument; nothing to drive" : $"instrument `{options.InstrumentKey}` is not in the site");
-        }
-
-        if (devices.Sequencer != null && Binding.SequencerEntity == null) {
-            Log(Level.Warn, "the site has no `sequencer` component; the sequencer's state has nowhere to go (add one to the site's assembly)");
-        }
-
+        // what this agent reaches first, so nothing it then says under an endpoint's key is taken for an entity
+        site = manifest;
+        lastEndpoints = null;
+        await ReportEndpointsIfChangedAsync(rebind: true).ConfigureAwait(false);
         lastDeclaration = null;
         await DeclareIfChangedAsync().ConfigureAwait(false);
     }
+
+    // ---- endpoints: what this agent reaches, and what each is bound to (v12) ----------------------
+
+    /// <summary>
+    /// Every device of the host as an endpoint, bound or not: its role, the driver's name for it, what identifies it,
+    /// its slots (a wheel's filters, a switch's outlets, by the driver's names) and the facts a part can be matched by.
+    /// The key is the role and the driver's id, so another driver chosen in the host is another endpoint and a
+    /// binding made to the first reads missing instead of driving a different device.
+    /// </summary>
+    public IReadOnlyList<Endpoint> Endpoints() {
+        var list = new List<Endpoint>();
+
+        void Add(string role, IEndpointDevice? device, IEnumerable<string>? slots = null, Action<Dictionary<string, Value>>? facts = null) {
+            EndpointInfo? info;
+
+            try {
+                info = device?.Endpoint;
+            } catch (Exception e) {
+                Log(Level.Warn, $"the {role} could not be described: {e.Message}");
+                return;
+            }
+
+            if (info == null || string.IsNullOrWhiteSpace(info.Id)) {
+                return;
+            }
+
+            var endpoint = new Endpoint {
+                Key = EndpointKey(role, info.Id),
+                Role = role,
+                Label = Short(info.Label, Endpoint.MaxLabel),
+                Identity = info.Identity.Where(i => !string.IsNullOrWhiteSpace(i.Value)).Take(8).Select(i => i with { Value = Short(i.Value, Endpoint.MaxKey) }).ToList(),
+                Present = info.Present,
+            };
+
+            foreach (var (name, value) in info.Facts) {
+                endpoint.Facts[name] = value;
+            }
+
+            if (info.Present) {
+                facts?.Invoke(endpoint.Facts);
+            }
+
+            if (slots != null) {
+                endpoint.Slots = slots.Take(Endpoint.MaxSlots).Select(n => Short(n, Endpoint.MaxSlotName)).ToList();
+            }
+
+            list.Add(endpoint);
+        }
+
+        Add(Endpoint.Mount, devices.Mount);
+        Add(Endpoint.Camera, devices.Camera, facts: f => {
+            if (devices.Camera!.Capabilities is { SensorWidth: > 0, SensorHeight: > 0 } caps) {
+                f["sensor_w"] = caps.SensorWidth;
+                f["sensor_h"] = caps.SensorHeight;
+            }
+        });
+        Add(Endpoint.FilterWheel, devices.FilterWheel, devices.FilterWheel?.Filters);
+        Add(Endpoint.Focuser, devices.Focuser);
+        Add(Endpoint.Enclosure, devices.Roof);
+        Add(Endpoint.PowerSwitch, devices.Power, devices.Power is { Connected: true } p ? p.Outlets.Select(o => o.Name) : null, f => f["outlets"] = devices.Power!.Outlets.Count);
+        Add(Endpoint.Sequencer, devices.Sequencer);
+        return list;
+    }
+
+    protected override IReadOnlyList<Endpoint>? EndpointsNow() => Endpoints();
+
+    /// <summary>An endpoint's key: the role and the driver's id.</summary>
+    public static string EndpointKey(string role, string deviceId) => Short($"{role}:{deviceId}", Endpoint.MaxKey);
+
+    private static string Short(string? text, int most) {
+        var clean = new string((text ?? string.Empty).Where(c => !char.IsControl(c)).ToArray()).Trim();
+        return clean.Length <= most ? clean : clean[..most];
+    }
+
+    /// <summary>What this agent reaches, or what it is bound to, changed (for a host that shows it).</summary>
+    public event Action? BindingChanged;
+
+    private string? lastEndpoints;
+    private SiteNamedWheel? namedWheel;
+    private Manifest site = new();
+
+    /// <summary>
+    /// Send the endpoint list when it differs from the last one sent (a device was chosen, connected or went away),
+    /// and read the binding again: the keys may have changed, and with them what is bound.
+    /// </summary>
+    private async Task ReportEndpointsIfChangedAsync(bool rebind = false) {
+        var endpoints = Endpoints();
+        var key = ProtocolJson.Encode(new EndpointsMsg { Endpoints = endpoints.ToList() });
+
+        if (key != lastEndpoints) {
+            lastEndpoints = key;
+            rebind = true;
+            await ReportEndpointsAsync(endpoints).ConfigureAwait(false);
+        }
+
+        if (rebind) {
+            Rebind(endpoints);
+        }
+    }
+
+    private void Rebind(IReadOnlyList<Endpoint> endpoints) {
+        var before = Binding;
+        var now = SiteBinding.FromManifest(site, AgentKey, endpoints.GroupBy(e => e.Role).ToDictionary(g => g.Key, g => g.First().Key));
+        namedWheel = devices.FilterWheel == null ? null : new SiteNamedWheel(devices.FilterWheel, now.FilterSlots);
+        Binding = now;
+        var was = Described(before);
+        var said = Described(now);
+
+        if (was != said || before.MountKey != now.MountKey || before.CameraKey != now.CameraKey || before.FilterWheelKey != now.FilterWheelKey || before.FocuserKey != now.FocuserKey || before.RoofKey != now.RoofKey || before.PowerKey != now.PowerKey) {
+            try {
+                BindingChanged?.Invoke();
+            } catch (Exception) {
+                // a host's view of the binding is not the agent's concern
+            }
+        }
+
+        if (was != said) {
+            lastDeclaration = null;
+            Log(Level.Info, said.Length == 0 ? "nothing this agent reaches is bound to a part of the site; bind its devices in the site's Hardware window" : $"bound: {said}");
+        }
+    }
+
+    private string Described(SiteBinding b) {
+        string Name(string? entity) => entity == null ? string.Empty : site.Entity(entity)?.Name is { Length: > 0 } name ? name : entity;
+        var parts = new (string Role, string? Entity)[] { ("mount", b.MountEntity), ("camera", b.CameraEntity), ("filter wheel", b.FilterWheelEntity), ("focuser", b.FocuserEntity), ("enclosure", b.RoofEntity), ("power switch", b.PowerEntity), ("sequencer", b.SequencerEntity) };
+        return string.Join(", ", parts.Where(x => x.Entity != null).Select(x => $"{x.Role} = {Name(x.Entity)}"));
+    }
+
+    /// <summary>What each of the host's devices is bound to, for a person to read: the role, the driver's name, and the part (null: bound to nothing).</summary>
+    public IReadOnlyList<(string Role, string Label, bool Present, string? Part)> BindingReport() {
+        var b = Binding;
+        var entityOf = new Dictionary<string, string?> {
+            [Endpoint.Mount] = b.MountEntity, [Endpoint.Camera] = b.CameraEntity, [Endpoint.FilterWheel] = b.FilterWheelEntity, [Endpoint.Focuser] = b.FocuserEntity,
+            [Endpoint.Enclosure] = b.RoofEntity, [Endpoint.PowerSwitch] = b.PowerEntity, [Endpoint.Sequencer] = b.SequencerEntity,
+        };
+        return Endpoints().Select(e => (e.Role, e.Label.Length > 0 ? e.Label : e.Key, e.Present, entityOf.GetValueOrDefault(e.Role) is { } entity ? site.Entity(entity)?.Name is { Length: > 0 } name ? name : entity : null)).ToList();
+    }
+
+    // the devices that are parts of the site: only these are driven (a set, a task, a command)
+    private IMountDevice? BoundMount => Binding.MountEntity != null ? devices.Mount : null;
+
+    private IFilterWheelDevice? BoundWheel => Binding.FilterWheelEntity != null ? namedWheel : null;
+
+    private IFocuserDevice? BoundFocuser => Binding.FocuserEntity != null ? devices.Focuser : null;
+
+    private IRoofDevice? BoundRoof => Binding.RoofEntity != null ? devices.Roof : null;
+
+    private IPowerSwitchDevice? BoundPower => Binding.PowerEntity != null ? devices.Power : null;
+
+    /// <summary>The driver's name for a filter the site names (a task's, a set's): what a host that switches filters itself must ask its wheel for.</summary>
+    public string DriverFilter(string siteName) => namedWheel?.ToDriver(siteName) ?? siteName;
+
+    /// <summary>The site's name for a filter the driver names (a frame's header).</summary>
+    public string SiteFilter(string driverName) => namedWheel?.ToSite(driverName) ?? driverName;
+
+    protected override bool IsMine(ObservationTask task) => task.Instrument == null || task.Instrument == Binding.InstrumentId || task.Program != null && Binding.SequencerEntity != null;
+
+    /// <summary>
+    /// Show which thing an endpoint is: a wheel goes a slot on and back, a focuser a few steps and back. Nothing else
+    /// moves harmlessly, and nothing is moved while a task runs or the agent only reports.
+    /// </summary>
+    protected override async Task OnIdentifyAsync(string endpoint, CancellationToken cancellationToken) {
+        var b = Binding;
+
+        if (options.TelemetryOnly) {
+            throw new InvalidOperationException(TelemetryOnlyReason);
+        }
+
+        if (RunningTasks.Count > 0) {
+            throw new InvalidOperationException("a task is running");
+        }
+
+        if (endpoint == b.FilterWheelKey && devices.FilterWheel is { Connected: true, Filters.Count: > 1 } wheel) {
+            var filters = wheel.Filters;
+            var at = wheel.CurrentFilter is { } current ? Math.Max(0, filters.ToList().FindIndex(f => string.Equals(f, current, StringComparison.OrdinalIgnoreCase))) : 0;
+            await wheel.ChangeFilterAsync(filters[(at + 1) % filters.Count], cancellationToken).ConfigureAwait(false);
+            await wheel.ChangeFilterAsync(filters[at], cancellationToken).ConfigureAwait(false);
+            await EventAsync($"{endpoint}: the wheel went to {filters[(at + 1) % filters.Count]} and back to {filters[at]}").ConfigureAwait(false);
+            return;
+        }
+
+        if (endpoint == b.FocuserKey && devices.Focuser is { Connected: true, Position: { } position } focuser) {
+            await focuser.MoveAsync(position + IdentifySteps, cancellationToken).ConfigureAwait(false);
+            await focuser.MoveAsync(position, cancellationToken).ConfigureAwait(false);
+            await EventAsync($"{endpoint}: the focuser went {IdentifySteps} steps out and back to {position}").ConfigureAwait(false);
+            return;
+        }
+
+        throw new NotSupportedException(Endpoints().Any(e => e.Key == endpoint) ? "it cannot be shown without moving something that matters, or it is not connected" : "this agent reaches no such thing");
+    }
+
+    /// <summary>How far a focuser is moved, and back, to show which one it is.</summary>
+    public const int IdentifySteps = 50;
 
     /// <summary>
     /// Send the declaration when it differs from the last one sent: the wheel's filters and the camera's binning
@@ -201,7 +385,8 @@ public class ObservatoryAgent : SiteAgent {
             }
         }
 
-        if (b.FilterWheelEntity != null && devices.FilterWheel is { } wheel) {
+        if (b.FilterWheelEntity != null && BoundWheel is { } wheel) {
+            // (by the site's names for the slots, where it has said)
             var filter = PropertyInfo.Text(Channels.Filter, wheel.Filters, "Filter in the light path").AsWritable();
             yield return new Entity { Id = b.FilterWheelEntity, Kind = EntityKind.Component, Properties = { filter } };
         }
@@ -225,6 +410,16 @@ public class ObservatoryAgent : SiteAgent {
             yield return roof;
         }
 
+        if (b.PowerEntity != null && devices.Power is { } power) {
+            // the outlets this switch has: set to switch them; one the part has and the driver does not is said so
+            var has = power.Connected ? power.Outlets.Count : 0;
+            var outlets = b.Outlets.Select(o => new PropertyInfo { Name = o.Property, Kind = PropertyKind.Text, Values = new List<string> { Channels.PowerOn, Channels.PowerOff, Channels.PowerCycle }, Description = "An outlet: on or off; set to switch it, set cycle for off, a wait and on again", Writable = o.Outlet <= has }).ToList();
+
+            if (outlets.Count > 0) {
+                yield return new Entity { Id = b.PowerEntity, Kind = EntityKind.Component, Properties = outlets };
+            }
+        }
+
         if (b.SequencerEntity != null && devices.Sequencer != null) {
             yield return new Entity {
                 Id = b.SequencerEntity,
@@ -240,7 +435,10 @@ public class ObservatoryAgent : SiteAgent {
     // ---- telemetry --------------------------------------------------------------------------------
 
     protected override async Task<StateMsg?> StateAsync(CancellationToken cancellationToken) {
+        await ReportEndpointsIfChangedAsync().ConfigureAwait(false);
         await DeclareIfChangedAsync().ConfigureAwait(false);
+        // every device's values go under its endpoint's key, bound or not: the service puts them on the part the
+        // endpoint is bound to, and keeps those of one bound to nothing beside it, for whoever binds it
         var b = Binding;
         var m = new StateMsg(Now());
         var mount = devices.Mount?.Read();
@@ -249,13 +447,13 @@ public class ObservatoryAgent : SiteAgent {
             m.Set(SiteEntityId, Channels.SiteLstDeg, lst);
         }
 
-        if (b.MountEntity != null && mount is { Connected: true }) {
+        if (b.MountKey != null && mount is { Connected: true }) {
             PublishMount(m, b, mount);
         }
 
-        if (CameraEntity is { } cameraEntity && devices.Camera?.Read() is { Connected: true } cam) {
+        if (b.CameraKey is { } cameraEntity && devices.Camera?.Read() is { Connected: true } cam) {
             m.Set(cameraEntity, Channels.CameraState, cam.Activity switch {
-                CameraActivity.Exposing => Channels.CameraStateExposing(devices.FilterWheel?.CurrentFilter ?? "L"),
+                CameraActivity.Exposing => Channels.CameraStateExposing(namedWheel?.CurrentFilter ?? "L"),
                 CameraActivity.ReadingOut => Channels.CameraStateReadingOut,
                 _ => Channels.CameraStateIdle,
             });
@@ -273,8 +471,8 @@ public class ObservatoryAgent : SiteAgent {
                     m.Set(cameraEntity, Channels.CameraCoolerSetpointC, setpoint);
                 }
 
-                if (cooler.PowerPct is { } power) {
-                    m.Set(cameraEntity, Channels.CameraCoolerPowerPct, power);
+                if (cooler.PowerPct is { } pct) {
+                    m.Set(cameraEntity, Channels.CameraCoolerPowerPct, pct);
                 }
             }
 
@@ -284,17 +482,25 @@ public class ObservatoryAgent : SiteAgent {
             }
         }
 
-        if (b.FilterWheelEntity != null && devices.FilterWheel is { Connected: true, CurrentFilter: { } filter }) {
-            m.Set(b.FilterWheelEntity, Channels.Filter, filter);
+        if (b.FilterWheelKey != null && namedWheel is { Connected: true, CurrentFilter: { } filter }) {
+            m.Set(b.FilterWheelKey, Channels.Filter, filter);
         }
 
-        if (b.FocuserEntity != null && devices.Focuser is { Connected: true, Position: { } position }) {
-            m.Set(b.FocuserEntity, Channels.Focus, position);
+        if (b.FocuserKey != null && devices.Focuser is { Connected: true, Position: { } position }) {
+            m.Set(b.FocuserKey, Channels.Focus, position);
         }
 
-        if (b.SequencerEntity != null && devices.Sequencer is { } sequencer) {
+        if (b.PowerKey != null && devices.Power is { Connected: true } power) {
+            var outlets = power.Outlets;
+
+            for (var i = 0; i < outlets.Count; i++) {
+                m.Set(b.PowerKey, Channels.PowerOutlet(i + 1), outlets[i].On ? Channels.PowerOn : Channels.PowerOff);
+            }
+        }
+
+        if (b.SequencerKey != null && devices.Sequencer is { } sequencer) {
             var s = sequencer.Read();
-            var e = b.SequencerEntity;
+            var e = b.SequencerKey;
             m.Set(e, Channels.SequencerState, !s.Connected ? Channels.SequencerStateDisconnected : s.Running ? Channels.SequencerStateRunning : Channels.SequencerStateIdle);
             m.Set(e, Channels.SequencerTelemetryOnly, options.TelemetryOnly);
             m.Set(e, Channels.SequencerRunner, Runner == TaskRunner.Agent ? Channels.SequencerRunnerAgent : ExternalRunnerActive ? Channels.SequencerRunnerSequence : Channels.SequencerRunnerWaiting);
@@ -310,20 +516,21 @@ public class ObservatoryAgent : SiteAgent {
             }
         }
 
-        if (b.RoofEntity != null && devices.Roof is { Connected: true } roof) {
+        if (b.RoofKey != null && devices.Roof is { Connected: true } roof) {
             // the state, never the joints that open it: the service poses the twin (v10)
             var r = roof.Read();
-            m.Set(b.RoofEntity, Channels.RoofState, RoofStateOf(r.Activity));
+            m.Set(b.RoofKey, Channels.RoofState, RoofStateOf(r.Activity));
 
-            if (b.RoofAzimuthProperty is { } bearing) {
-                if (r.AzimuthDeg is { } az && !double.IsNaN(az)) {
-                    m.Set(b.RoofEntity, bearing, az);
-                }
+            // a dome's bearing goes under the property the part names for it, so only once it is bound to one
+            if (b.RoofAzimuthProperty is { } bearing && r.AzimuthDeg is { } az && !double.IsNaN(az)) {
+                m.Set(b.RoofKey, bearing, az);
+            }
 
-                m.Set(b.RoofEntity, Channels.EnclosureSlewing, r.Slewing);
-                m.Set(b.RoofEntity, Channels.EnclosureFollowing, r.Following);
-                m.Set(b.RoofEntity, Channels.EnclosureAtPark, r.AtPark);
-                m.Set(b.RoofEntity, Channels.EnclosureAtHome, r.AtHome);
+            if (b.RoofAzimuthProperty != null || r.AzimuthDeg != null) {
+                m.Set(b.RoofKey, Channels.EnclosureSlewing, r.Slewing);
+                m.Set(b.RoofKey, Channels.EnclosureFollowing, r.Following);
+                m.Set(b.RoofKey, Channels.EnclosureAtPark, r.AtPark);
+                m.Set(b.RoofKey, Channels.EnclosureAtHome, r.AtHome);
             }
         }
 
@@ -346,9 +553,14 @@ public class ObservatoryAgent : SiteAgent {
     };
 
     private void PublishMount(StateMsg m, SiteBinding b, MountReading mount) {
-        var entity = b.MountEntity!;
+        var entity = b.MountKey!;
 
-        if (b.IsAltAz) {
+        // the axes go under the joints of the part, which only a mount bound to one has
+        if (b.MountEntity == null) {
+            if (mount.DeclinationJ2000Deg is { } decJ2000) {
+                m.Set(entity, Channels.MountDecDeg, decJ2000);
+            }
+        } else if (b.IsAltAz) {
             if (mount.AzimuthDeg is { } az && mount.AltitudeDeg is { } alt) {
                 m.Set(entity, b.HaJoint, az);
                 m.Set(entity, b.DecJoint, alt);
@@ -416,13 +628,19 @@ public class ObservatoryAgent : SiteAgent {
     /// <summary>The frame info with the binding's entity ids filled in where the host left them open.</summary>
     public FrameInfo Complete(FrameInfo info) {
         var b = Binding;
-        info.Camera ??= CameraEntity ?? throw new InvalidOperationException("no camera entity to announce frames from (the agent is not bound to an instrument)");
+        info.Camera ??= CameraEntity ?? throw new InvalidOperationException("no camera entity to announce frames from (the host has no camera)");
+
+        // a host names the filter as its driver does; the site's name for the slot is what is said of the part
+        if (info.Filter is { Length: > 0 } named) {
+            info.Filter = SiteFilter(named);
+        }
+
         info.Instrument ??= b.MountEntity;
         // the task is the host's to name, from the exposure it made (v7 slots); a frame it does not attribute stays
         // unattributed rather than guessed from whatever task happens to be running
 
         if (info.Filters.Count == 0 && b.FilterWheelEntity != null) {
-            var filter = info.Filter ?? devices.FilterWheel?.CurrentFilter;
+            var filter = info.Filter ?? BoundWheel?.CurrentFilter;
 
             if (!string.IsNullOrEmpty(filter)) {
                 info.Filters[b.FilterWheelEntity] = filter;
@@ -447,11 +665,11 @@ public class ObservatoryAgent : SiteAgent {
     protected override async Task RunTaskAsync(TaskHandle handle) {
         var task = handle.Task;
         var ct = handle.Cancelled;
-        var mount = devices.Mount ?? throw new InvalidOperationException("no mount device");
+        var mount = BoundMount ?? throw new InvalidOperationException("this agent's mount is bound to no instrument of the site (bind it in the site's Hardware window)");
         var camera = devices.Camera ?? throw new InvalidOperationException("no camera device");
 
-        if (Binding.InstrumentId != null && task.Instrument != null && task.Instrument != Binding.InstrumentId) {
-            throw new InvalidOperationException($"task is for instrument {task.Instrument}; this agent drives {Binding.InstrumentId}");
+        if (task.Instrument != null && task.Instrument != Binding.InstrumentId) {
+            throw new InvalidOperationException($"task is for instrument {task.Instrument}; this agent's mount is bound to {Binding.InstrumentId}");
         }
 
         if (task.TotalFrames > 0 && Enumerable.Range(0, task.TotalFrames).All(task.Have.Contains)) {
@@ -474,7 +692,7 @@ public class ObservatoryAgent : SiteAgent {
 
             if (options.OpenEnclosureForTasks) {
                 await EnsureRoofOpenAsync(handle, ct).ConfigureAwait(false);
-            } else if (Binding.RoofEntity != null && devices.Roof is { Connected: true } enclosure && enclosure.Read().Activity != RoofActivity.Open) {
+            } else if (BoundRoof is { Connected: true } enclosure && enclosure.Read().Activity != RoofActivity.Open) {
                 await handle.EventAsync($"{task.Name}: the enclosure is {RoofStateOf(enclosure.Read().Activity)}; exposing anyway (open it from the service, or turn on opening it for tasks)", Level.Warn).ConfigureAwait(false);
             }
 
@@ -562,7 +780,7 @@ public class ObservatoryAgent : SiteAgent {
     /// </summary>
     public TaskPlan PlanTask(TaskHandle handle) {
         var task = handle.Task;
-        var mount = devices.Mount;
+        var mount = BoundMount;
         var frames = task.Sequence.SelectMany(e => Enumerable.Repeat(e, Math.Max(0, e.Count))).ToList();
         var have = task.Have.Where(i => i >= 0 && i < frames.Count).ToHashSet();
         var exposures = frames.Select((f, i) => new PlannedExposure(i, f.Seconds, f.FilterFor(Binding.FilterWheelEntity), f.Binning, f.Gain, f.Offset, f.ReadoutMode, f.Roi)).Where(p => !have.Contains(p.Index)).ToList();
@@ -654,9 +872,9 @@ public class ObservatoryAgent : SiteAgent {
     }
 
     private async Task EnsureRoofOpenAsync(TaskHandle handle, CancellationToken ct) {
-        var roof = devices.Roof;
+        var roof = BoundRoof;
 
-        if (roof is not { Connected: true } || Binding.RoofEntity == null) {
+        if (roof is not { Connected: true }) {
             return;
         }
 
@@ -670,7 +888,7 @@ public class ObservatoryAgent : SiteAgent {
     }
 
     private async Task SelectFilterAsync(TaskHandle handle, string? filter, CancellationToken ct) {
-        var wheel = devices.FilterWheel;
+        var wheel = BoundWheel;
 
         // null: the exposure names other wheels and leaves this one where it is
         if (filter == null || wheel is not { Connected: true }) {
@@ -716,7 +934,7 @@ public class ObservatoryAgent : SiteAgent {
         }
 
         if (entity == b.FilterWheelEntity && b.FilterWheelEntity != null) {
-            if (devices.FilterWheel is not { Connected: true } wheel) {
+            if (BoundWheel is not { Connected: true } wheel) {
                 return SetReply.Unbound("the filter wheel is not connected");
             }
 
@@ -735,7 +953,7 @@ public class ObservatoryAgent : SiteAgent {
         }
 
         if (entity == b.FocuserEntity && b.FocuserEntity != null) {
-            if (devices.Focuser is not { Connected: true } focuser) {
+            if (BoundFocuser is not { Connected: true } focuser) {
                 return SetReply.Unbound("the focuser is not connected");
             }
 
@@ -750,7 +968,7 @@ public class ObservatoryAgent : SiteAgent {
         }
 
         if (entity == b.RoofEntity && b.RoofEntity != null) {
-            if (devices.Roof is not { Connected: true } roof) {
+            if (BoundRoof is not { Connected: true } roof) {
                 return SetReply.Unbound("no roof or dome is connected");
             }
 
@@ -799,6 +1017,10 @@ public class ObservatoryAgent : SiteAgent {
             return await SetCameraAsync(values, cancellationToken).ConfigureAwait(false);
         }
 
+        if (entity == b.PowerEntity && b.PowerEntity != null) {
+            return await SetPowerAsync(requestId, values, cancellationToken).ConfigureAwait(false);
+        }
+
         return SetReply.Unbound("this agent drives no device behind that entity");
     }
 
@@ -828,6 +1050,72 @@ public class ObservatoryAgent : SiteAgent {
             await SetEndAsync(requestId, end, cancellationToken).ConfigureAwait(false);
         }, CancellationToken.None);
         return SetReply.Accepted(underWay);
+    }
+
+    /// <summary>
+    /// An outlet of the power switch: <c>on</c>, <c>off</c>, or <c>cycle</c> for off, a wait and on again (accepted,
+    /// then done once it reads on). A critical outlet is never switched off from afar: the service refuses that before
+    /// anything is sent, and so does this. It may be cycled; an outlet that feeds this very computer would not come
+    /// back from a cycle run here, and whether it does is the site's wiring to say, not this agent's.
+    /// </summary>
+    private async Task<SetReply> SetPowerAsync(string requestId, IReadOnlyDictionary<string, Value> values, CancellationToken cancellationToken) {
+        if (BoundPower is not { Connected: true } power) {
+            return SetReply.Unbound("the power switch is not connected");
+        }
+
+        if (values.Count != 1 || Channels.PowerOutletOf(values.Keys.First()) is not { } outlet) {
+            return SetReply.Unsupported("a power switch takes one outlet at a time: outlet_<n> = on, off or cycle");
+        }
+
+        var property = values.Keys.First();
+
+        if (outlet > power.Outlets.Count) {
+            return SetReply.Unsupported($"this switch has {power.Outlets.Count} outlet(s); there is no outlet {outlet}");
+        }
+
+        var asked = values[property].AsText();
+        var wired = Binding.Outlets.FirstOrDefault(o => o.Outlet == outlet);
+        var name = wired?.Name is { Length: > 0 } called ? called : $"outlet {outlet}";
+        bool On() => power.Outlets.Count >= outlet && power.Outlets[outlet - 1].On;
+        string Word() => On() ? Channels.PowerOn : Channels.PowerOff;
+
+        switch (asked) {
+            case Channels.PowerOn:
+            case Channels.PowerOff:
+                var on = asked == Channels.PowerOn;
+
+                if (!on && wired?.Critical == true) {
+                    return SetReply.Rejected($"{name} is critical: it may be cycled and is never switched off from afar");
+                }
+
+                return await SettleAsync(requestId, on ? "switching on" : "switching off", async () => {
+                    await power.SwitchAsync(outlet, on, cancellationToken).ConfigureAwait(false);
+                    await UntilAsync(() => On() == on, () => $"{name} still reads {Word()}", cancellationToken).ConfigureAwait(false);
+                    return SetReply.Done($"{name} {Word()}", property, Word());
+                }, cancellationToken).ConfigureAwait(false);
+
+            case Channels.PowerCycle:
+                // accepted now; done once it is on again
+                _ = Task.Run(async () => {
+                    SetReply end;
+
+                    try {
+                        await power.SwitchAsync(outlet, false, cancellationToken).ConfigureAwait(false);
+                        await Task.Delay(options.CycleOff, cancellationToken).ConfigureAwait(false);
+                        await power.SwitchAsync(outlet, true, cancellationToken).ConfigureAwait(false);
+                        await UntilAsync(On, () => $"{name} did not come back on", cancellationToken).ConfigureAwait(false);
+                        end = SetReply.Done($"{name} cycled", property, Channels.PowerOn);
+                    } catch (Exception e) {
+                        end = SetReply.Rejected(e.Message);
+                    }
+
+                    await SetEndAsync(requestId, end, cancellationToken).ConfigureAwait(false);
+                }, CancellationToken.None);
+                return SetReply.Accepted($"{name} off, then on again");
+
+            default:
+                return SetReply.Rejected($"an outlet is set {Channels.PowerOn}, {Channels.PowerOff} or {Channels.PowerCycle}, not `{values[property]}`");
+        }
     }
 
     /// <summary>
@@ -910,7 +1198,7 @@ public class ObservatoryAgent : SiteAgent {
     }
 
     private async Task<SetReply> SetMountAsync(string requestId, IReadOnlyDictionary<string, Value> values, CancellationToken cancellationToken) {
-        var mount = devices.Mount;
+        var mount = BoundMount;
 
         if (mount == null || !mount.Read().Connected) {
             return SetReply.Unbound("the mount is not connected");
@@ -1029,11 +1317,17 @@ public class ObservatoryAgent : SiteAgent {
             throw new InvalidOperationException($"{command.Kind} refused: {TelemetryOnlyReason}");
         }
 
-        var mount = devices.Mount;
-        var roof = devices.Roof;
+        // a command is the site's and goes to every agent of it: one that drives nothing the command is about
+        // answers `unsupported`, which is not the command's end while another agent has still to answer
+        var mount = BoundMount;
+        var roof = BoundRoof;
 
         switch (command.Kind) {
             case CommandKinds.Stop:
+                if (mount == null && RunningTasks.Count == 0) {
+                    throw new NotSupportedException(command.Kind);
+                }
+
                 CancelRunningTasks();
                 Supersede(command, CommandKinds.Park, CommandKinds.Safe);
 
@@ -1082,6 +1376,10 @@ public class ObservatoryAgent : SiteAgent {
             }
 
             case CommandKinds.Safe: {
+                if (mount == null && roof == null && RunningTasks.Count == 0) {
+                    throw new NotSupportedException(command.Kind);
+                }
+
                 CancelRunningTasks();
                 var parks = mount is { } pm && pm.Read().Connected ? pm : null;
                 var closes = options.CloseRoofOnSafe && roof is { Connected: true } ? roof : null;
@@ -1108,8 +1406,8 @@ public class ObservatoryAgent : SiteAgent {
                 throw new NotSupportedException(command.Kind);
         }
 
-        IMountDevice RequireMount() => mount is { } d && d.Read().Connected ? d : throw new InvalidOperationException("mount is not connected");
-        IRoofDevice RequireRoof() => roof is { Connected: true } d ? d : throw new InvalidOperationException("no roof is connected");
+        IMountDevice RequireMount() => mount == null ? throw new NotSupportedException(command.Kind) : mount.Read().Connected ? mount : throw new InvalidOperationException("mount is not connected");
+        IRoofDevice RequireRoof() => roof == null ? throw new NotSupportedException(command.Kind) : roof.Connected ? roof : throw new InvalidOperationException("no roof is connected");
     }
 
     /// <summary>A command taken and not yet carried out.</summary>

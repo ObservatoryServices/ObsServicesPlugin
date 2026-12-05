@@ -39,6 +39,19 @@ public sealed class NinaCamera : ICameraDevice {
         this.profiles = profiles;
     }
 
+    public EndpointInfo? Endpoint {
+        get {
+            var info = camera.GetInfo();
+            var facts = new Dictionary<string, Value>();
+
+            if (info is { Connected: true, PixelSize: > 0 } && !double.IsNaN(info.PixelSize)) {
+                facts["pixel_um"] = info.PixelSize;
+            }
+
+            return NinaEndpoint.Of(info, () => camera.GetDevice() as IDevice, profiles.ActiveProfile?.CameraSettings?.Id, facts);
+        }
+    }
+
     public CameraReading Read() {
         var info = camera.GetInfo();
 

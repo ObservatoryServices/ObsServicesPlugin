@@ -185,6 +185,13 @@ public sealed class EntitiesMsg : Up {
     public List<Entity> Entities { get; set; } = new();
 }
 
+/// <summary>Everything this agent can reach, bound or not (v12): the whole list, each time it changes.</summary>
+public sealed class EndpointsMsg : Up {
+    internal override string Type => "endpoints";
+
+    public List<Endpoint> Endpoints { get; set; } = new();
+}
+
 // ---- service → agent ("down") ---------------------------------------------------------------
 
 /// <summary>Service → agent. Deserialized from an object tagged with <c>type</c> (see <see cref="ProtocolJson"/>).</summary>
@@ -197,6 +204,17 @@ public sealed class Welcome : Down {
     public double ServerTime { get; set; }
 
     public Manifest Manifest { get; set; } = new();
+
+    /// <summary>Which agent of the site this connection is (v12): the <c>agent</c> of the manifest's bindings that are its own. Empty from a service before v12.</summary>
+    public string Agent { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// Show which physical thing this endpoint is (v12): do something harmless that a person standing at it can see
+/// (a wheel a slot on and back, a focuser a few steps and back).
+/// </summary>
+public sealed class Identify : Down {
+    public string Endpoint { get; set; } = string.Empty;
 }
 
 /// <summary>The site changed while the agent was connected: the new manifest.</summary>
@@ -303,6 +321,7 @@ public sealed class UpJsonConverter : JsonConverter<Up> {
             "event" => node.Deserialize<Event>(inner),
             "ack" => node.Deserialize<Ack>(inner),
             "entities" => node.Deserialize<EntitiesMsg>(inner),
+            "endpoints" => node.Deserialize<EndpointsMsg>(inner),
             "image_captured" => node.Deserialize<ImageCaptured>(inner),
             "image_inventory" => node.Deserialize<ImageInventory>(inner),
             _ => throw new JsonException($"unknown up message type `{type}`"),
@@ -341,6 +360,7 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
             "image_grant" => node.Deserialize<ImageGrant>(inner),
             "image_release" => node.Deserialize<ImageRelease>(inner),
             "log_level" => node.Deserialize<LogLevelRequest>(inner),
+            "identify" => node.Deserialize<Identify>(inner),
             _ => throw new JsonException($"unknown down message type `{type}`"),
         };
     }
@@ -356,6 +376,7 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
             ImageGrant g => ("image_grant", g),
             ImageRelease r => ("image_release", r),
             LogLevelRequest l => ("log_level", l),
+            Identify i => ("identify", i),
             _ => throw new JsonException($"unknown down message {value.GetType().Name}"),
         };
         var node = JsonSerializer.SerializeToNode(payload, payload.GetType(), ProtocolJson.Options) as JsonObject ?? new JsonObject();
@@ -373,7 +394,7 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
 /// <summary>Serializer settings shared by every protocol type.</summary>
 public static class ProtocolJson {
     /// <summary>Wire protocol version this library speaks.</summary>
-    public const int Version = 10;
+    public const int Version = 12;
 
     public static readonly JsonSerializerOptions Options = new() {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,

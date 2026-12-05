@@ -18,6 +18,13 @@ public sealed class FakeClock {
 }
 
 public sealed class FakeMount : IMountDevice {
+    /// <summary>What the driver calls this device; null = the host has none chosen. A serial makes its identity strong.</summary>
+    public string? EndpointId { get; set; } = "fake.mount";
+
+    public string? Serial { get; set; }
+
+    public EndpointInfo? Endpoint => EndpointId == null ? null : new EndpointInfo(EndpointId, "Fake mount", Serial == null ? new[] { new Identity(IdentityBy.Driver, EndpointId) } : new[] { new Identity(IdentityBy.Driver, EndpointId), new Identity(IdentityBy.Serial, Serial) });
+
     private readonly FakeClock clock;
     private readonly double lonDeg;
     private readonly double latDeg;
@@ -145,6 +152,13 @@ public sealed class FakeMount : IMountDevice {
 }
 
 public sealed class FakeCamera : ICameraDevice {
+    /// <summary>What the driver calls this device; null = the host has none chosen. A serial makes its identity strong.</summary>
+    public string? EndpointId { get; set; } = "fake.camera";
+
+    public string? Serial { get; set; }
+
+    public EndpointInfo? Endpoint => EndpointId == null ? null : new EndpointInfo(EndpointId, "Fake camera", Serial == null ? new[] { new Identity(IdentityBy.Driver, EndpointId) } : new[] { new Identity(IdentityBy.Driver, EndpointId), new Identity(IdentityBy.Serial, Serial) }, Connected);
+
     private readonly FakeClock clock;
     private readonly object gate = new();
     private CameraActivity activity = CameraActivity.Idle;
@@ -333,6 +347,13 @@ public sealed class FakeCamera : ICameraDevice {
 }
 
 public sealed class FakeFilterWheel : IFilterWheelDevice {
+    /// <summary>What the driver calls this device; null = the host has none chosen. A serial makes its identity strong.</summary>
+    public string? EndpointId { get; set; } = "fake.wheel";
+
+    public string? Serial { get; set; }
+
+    public EndpointInfo? Endpoint => EndpointId == null ? null : new EndpointInfo(EndpointId, "Fake wheel", Serial == null ? new[] { new Identity(IdentityBy.Driver, EndpointId) } : new[] { new Identity(IdentityBy.Driver, EndpointId), new Identity(IdentityBy.Serial, Serial) });
+
     private readonly FakeClock clock;
 
     public FakeFilterWheel(FakeClock clock, params string[] filters) {
@@ -361,6 +382,13 @@ public sealed class FakeFilterWheel : IFilterWheelDevice {
 }
 
 public sealed class FakeRoof : IRoofDevice {
+    /// <summary>What the driver calls this device; null = the host has none chosen. A serial makes its identity strong.</summary>
+    public string? EndpointId { get; set; } = "fake.roof";
+
+    public string? Serial { get; set; }
+
+    public EndpointInfo? Endpoint => EndpointId == null ? null : new EndpointInfo(EndpointId, "Fake roof", Serial == null ? new[] { new Identity(IdentityBy.Driver, EndpointId) } : new[] { new Identity(IdentityBy.Driver, EndpointId), new Identity(IdentityBy.Serial, Serial) });
+
     private readonly FakeClock clock;
     private RoofActivity activity = RoofActivity.Closed;
 
@@ -442,7 +470,44 @@ public sealed class FakeRoof : IRoofDevice {
     }
 }
 
+/// <summary>A power switch: outlets that are on or off, switched after a moment.</summary>
+public sealed class FakePowerSwitch : IPowerSwitchDevice {
+    private readonly FakeClock clock;
+    private readonly bool[] on;
+
+    public FakePowerSwitch(FakeClock clock, int outlets = 8) {
+        this.clock = clock;
+        on = Enumerable.Repeat(true, outlets).ToArray();
+    }
+
+    public string? EndpointId { get; set; } = "fake.switch";
+
+    public EndpointInfo? Endpoint => EndpointId == null ? null : new EndpointInfo(EndpointId, "Fake switch", new[] { new Identity(IdentityBy.Driver, EndpointId), new Identity(IdentityBy.Network, "10.0.0.9:80") });
+
+    public bool Connected { get; set; } = true;
+
+    /// <summary>Simulated seconds a relay takes.</summary>
+    public double SwitchSeconds { get; set; } = 1;
+
+    public List<string> Calls { get; } = new();
+
+    public IReadOnlyList<OutletReading> Outlets => on.Select((o, i) => new OutletReading($"Relay {i + 1}", o)).ToList();
+
+    public async Task SwitchAsync(int outlet, bool to, CancellationToken ct) {
+        lock (Calls) Calls.Add($"{outlet} {(to ? "on" : "off")}");
+        await clock.SleepAsync(SwitchSeconds, ct);
+        on[outlet - 1] = to;
+    }
+}
+
 public sealed class FakeFocuser : IFocuserDevice {
+    /// <summary>What the driver calls this device; null = the host has none chosen. A serial makes its identity strong.</summary>
+    public string? EndpointId { get; set; } = "fake.focuser";
+
+    public string? Serial { get; set; }
+
+    public EndpointInfo? Endpoint => EndpointId == null ? null : new EndpointInfo(EndpointId, "Fake focuser", Serial == null ? new[] { new Identity(IdentityBy.Driver, EndpointId) } : new[] { new Identity(IdentityBy.Driver, EndpointId), new Identity(IdentityBy.Serial, Serial) });
+
     public bool Connected { get; set; } = true;
 
     public int? Position { get; set; } = 15000;
@@ -458,6 +523,13 @@ public sealed class FakeFocuser : IFocuserDevice {
 /// time, one frame at a time, and remembers the bodies it was handed.
 /// </summary>
 public sealed class FakeSequencerHost : ISequencerHost {
+    /// <summary>What the driver calls this device; null = the host has none chosen. A serial makes its identity strong.</summary>
+    public string? EndpointId { get; set; } = "fake.sequencer";
+
+    public string? Serial { get; set; }
+
+    public EndpointInfo? Endpoint => EndpointId == null ? null : new EndpointInfo(EndpointId, "Fake sequencer", Serial == null ? new[] { new Identity(IdentityBy.Driver, EndpointId) } : new[] { new Identity(IdentityBy.Driver, EndpointId), new Identity(IdentityBy.Serial, Serial) });
+
     private readonly FakeClock clock;
     private bool running;
     private string? program;

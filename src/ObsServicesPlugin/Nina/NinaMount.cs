@@ -1,6 +1,7 @@
 using NINA.Astrometry;
 using NINA.Core.Model;
 using NINA.Equipment.Interfaces.Mediator;
+using NINA.Profile.Interfaces;
 using ObsServices.Core;
 using ObsServices.Core.Devices;
 
@@ -10,10 +11,14 @@ namespace ObsServicesPlugin.Nina;
 public sealed class NinaMount : IMountDevice {
     private static readonly IProgress<ApplicationStatus> NoProgress = new Progress<ApplicationStatus>();
     private readonly ITelescopeMediator telescope;
+    private readonly IProfileService? profiles;
 
-    public NinaMount(ITelescopeMediator telescope) {
+    public NinaMount(ITelescopeMediator telescope, IProfileService? profiles = null) {
         this.telescope = telescope;
+        this.profiles = profiles;
     }
+
+    public EndpointInfo? Endpoint => NinaEndpoint.Of(telescope.GetInfo(), () => telescope.GetDevice() as NINA.Equipment.Interfaces.IDevice, profiles?.ActiveProfile?.TelescopeSettings?.Id);
 
     public MountReading Read() {
         var info = telescope.GetInfo();

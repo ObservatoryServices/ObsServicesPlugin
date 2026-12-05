@@ -594,7 +594,9 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
 
         foreach (var slot in plan.Exposures) {
             if (slot.Filter != null && !string.Equals(slot.Filter, currentFilter, StringComparison.OrdinalIgnoreCase)) {
-                var info = filters.FirstOrDefault(f => string.Equals(f.Name, slot.Filter, StringComparison.OrdinalIgnoreCase));
+                // the task names the filter as the site does; N.I.N.A.'s own name for that slot is what its wheel is asked for
+                var wanted = agent.DriverFilter(slot.Filter);
+                var info = filters.FirstOrDefault(f => string.Equals(f.Name, wanted, StringComparison.OrdinalIgnoreCase));
 
                 if (info != null) {
                     filterSwitch!.Filter = info;

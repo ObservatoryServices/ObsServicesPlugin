@@ -37,6 +37,7 @@ public class ResilienceTests {
 
         try {
             await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+            await agent.BindAsync(http: admin);
             await Task.Delay(400);
             Assert.That(agent.LastError, Is.Null);
             Assert.That(agent.ConsecutiveFailures, Is.Zero);
@@ -57,6 +58,7 @@ public class ResilienceTests {
             var reconnectStarted = DateTime.UtcNow;
             await agent.Connected.WaitAsync(TimeSpan.FromSeconds(15));
             await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+            await agent.BindAsync(http: admin);
             var reconnectTook = DateTime.UtcNow - reconnectStarted;
             Assert.That(agent.ConsecutiveFailures, Is.Zero, "a successful connect resets the failure count");
             Assert.That(agent.LastError, Is.Null);

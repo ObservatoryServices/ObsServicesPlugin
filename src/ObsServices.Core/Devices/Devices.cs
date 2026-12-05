@@ -45,7 +45,28 @@ public sealed record MountReading(
     public static readonly MountReading Disconnected = new(false, MountState.Disconnected, null, null, null, null, null, null, null);
 }
 
-public interface IMountDevice {
+/// <summary>
+/// What a device says of itself so the service can list it as an endpoint (protocol v12): the agent no longer decides
+/// which device is which part of the site, it says what it reaches and a person binds it.
+/// </summary>
+/// <param name="Id">The host's own stable name for the device among those of its kind (a driver id). The endpoint's key is the role and this.</param>
+/// <param name="Label">What the driver calls it, for a person to read.</param>
+/// <param name="Identity">Every identifying fact the host could read; a driver's name is weak, a serial or a network address strong.</param>
+/// <param name="Present">It answers now; false for one that is chosen and not connected.</param>
+public sealed record EndpointInfo(string Id, string Label, IReadOnlyList<Protocol.Identity> Identity, bool Present = true) {
+    /// <summary>Facts that help match it to a part (<c>model</c>); the agent adds what the device's kind implies (sensor size, outlet count).</summary>
+    public IReadOnlyDictionary<string, Protocol.Value> Facts { get; init; } = new Dictionary<string, Protocol.Value>();
+
+    /// <summary>A device known by its driver's name only.</summary>
+    public static EndpointInfo ByDriver(string id, string label, bool present = true) => new(id, label, new[] { new Protocol.Identity(Protocol.IdentityBy.Driver, id) }, present);
+}
+
+public interface IEndpointDevice {
+    /// <summary>The device as an endpoint; null when the host has none of this kind chosen.</summary>
+    EndpointInfo? Endpoint { get; }
+}
+
+public interface IMountDevice : IEndpointDevice {
     MountReading Read();
 
     /// <summary>Slew to J2000 coordinates and return once the mount has settled.</summary>
@@ -111,7 +132,7 @@ public sealed record CameraCapabilities(IReadOnlyList<(int X, int Y)> BinningMod
 /// <param name="Offset">Camera offset; null = the camera's own.</param>
 public sealed record ExposureRequest(double Seconds, string Filter, string TargetName, double RaJ2000Deg, double DecJ2000Deg, string TaskId, string TaskName, int FrameIndex, int FrameCount, int Attempt = 0, int? Binning = null, Roi? Roi = null, int? Gain = null, int? Offset = null);
 
-public interface ICameraDevice {
+public interface ICameraDevice : IEndpointDevice {
     CameraReading Read();
 
     /// <summary>What the camera can do; <see cref="CameraCapabilities.Unknown"/> until it is connected.</summary>
@@ -131,7 +152,7 @@ public interface ICameraDevice {
     Task<CoolerActivity> SetCoolerAsync(CoolerActivity to, CancellationToken cancellationToken);
 }
 
-public interface IFilterWheelDevice {
+public interface IFilterWheelDevice : IEndpointDevice {
     bool Connected { get; }
 
     IReadOnlyList<string> Filters { get; }
@@ -166,7 +187,7 @@ public sealed record RoofReading(RoofActivity Activity, double? AzimuthDeg = nul
 /// An enclosure: a roll-off roof, a clamshell or a dome, whatever stands between the telescope and the sky. The two
 /// bearing actions are for one that turns; a roof throws <see cref="NotSupportedException"/> from them.
 /// </summary>
-public interface IRoofDevice {
+public interface IRoofDevice : IEndpointDevice {
     bool Connected { get; }
 
     RoofReading Read();
@@ -182,7 +203,7 @@ public interface IRoofDevice {
     Task SetFollowingAsync(bool on, CancellationToken cancellationToken);
 }
 
-public interface IFocuserDevice {
+public interface IFocuserDevice : IEndpointDevice {
     bool Connected { get; }
 
     int? Position { get; }
@@ -212,7 +233,7 @@ public sealed record SequencerReading(
 /// The sequencing software on site (N.I.N.A.'s advanced sequencer, a script runner): the thing that
 /// runs programs. Binds to the site's <c>sequencer</c> component when there is one.
 /// </summary>
-public interface ISequencerHost {
+public interface ISequencerHost : IEndpointDevice {
     SequencerReading Read();
 
     /// <summary>Program formats this host runs; each becomes a <c>program:&lt;format&gt;</c> capability.</summary>
@@ -227,7 +248,76 @@ public interface ISequencerHost {
 }
 
 /// <summary>What a host has plugged in. Any member may be null (not present) or report disconnected.</summary>
+/// <summary>One outlet of a power switch as its driver has it: the driver's name for it and whether it is on.</summary>
+public sealed record OutletReading(string Name, bool On);
+
+/// <summary>A power switch (v11): outlets that are on or off, in the driver's own order.</summary>
+public interface IPowerSwitchDevice : IEndpointDevice {
+    bool Connected { get; }
+
+    /// <summary>The outlets, first to last; outlet 1 of the site's part is the first.</summary>
+    IReadOnlyList<OutletReading> Outlets { get; }
+
+    /// <summary>Switch outlet <paramref name="outlet"/> (from 1); returns when the driver has taken it.</summary>
+    Task SwitchAsync(int outlet, bool on, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// A filter wheel speaking the site's names for its slots (v12): the site says what each position of a bound wheel is
+/// called, by position, and the agent uses those names in everything it says of the part. With no names from the site
+/// the driver's stand.
+/// </summary>
+public sealed class SiteNamedWheel : IFilterWheelDevice {
+    private readonly IFilterWheelDevice wheel;
+    private readonly IReadOnlyList<string> siteNames;
+
+    public SiteNamedWheel(IFilterWheelDevice wheel, IReadOnlyList<string>? siteNames) {
+        this.wheel = wheel;
+        this.siteNames = siteNames ?? Array.Empty<string>();
+    }
+
+    public EndpointInfo? Endpoint => wheel.Endpoint;
+
+    public bool Connected => wheel.Connected;
+
+    public IReadOnlyList<string> Filters => wheel.Filters.Select((name, i) => SiteNameAt(i) ?? name).ToList();
+
+    public string? CurrentFilter => wheel.CurrentFilter is { } name ? ToSite(name) : null;
+
+    public Task ChangeFilterAsync(string filter, CancellationToken cancellationToken) => wheel.ChangeFilterAsync(ToDriver(filter), cancellationToken);
+
+    private string? SiteNameAt(int i) => i >= 0 && i < siteNames.Count && !string.IsNullOrWhiteSpace(siteNames[i]) ? siteNames[i] : null;
+
+    /// <summary>The site's name for the slot the driver calls <paramref name="driverName"/>; the name itself when it is no slot of the driver's.</summary>
+    public string ToSite(string driverName) {
+        var filters = wheel.Filters;
+
+        for (var i = 0; i < filters.Count; i++) {
+            if (string.Equals(filters[i], driverName, StringComparison.OrdinalIgnoreCase)) {
+                return SiteNameAt(i) ?? filters[i];
+            }
+        }
+
+        return driverName;
+    }
+
+    /// <summary>The driver's name for the slot the site calls <paramref name="siteName"/>; the name itself when the site has not named it.</summary>
+    public string ToDriver(string siteName) {
+        var filters = wheel.Filters;
+
+        for (var i = 0; i < filters.Count; i++) {
+            if (string.Equals(SiteNameAt(i), siteName, StringComparison.OrdinalIgnoreCase)) {
+                return filters[i];
+            }
+        }
+
+        return siteName;
+    }
+}
+
 public interface IDeviceSet {
+    IPowerSwitchDevice? Power { get; }
+
     IMountDevice? Mount { get; }
 
     ICameraDevice? Camera { get; }
@@ -243,6 +333,8 @@ public interface IDeviceSet {
 
 /// <summary>A plain bag of devices for hosts that compose them by hand.</summary>
 public sealed class DeviceSet : IDeviceSet {
+    public IPowerSwitchDevice? Power { get; init; }
+
     public IMountDevice? Mount { get; init; }
 
     public ICameraDevice? Camera { get; init; }

@@ -21,13 +21,17 @@ The rest of this guide is about the second way.
 Options › Plugins › Telescope Control.
 
 1. **Connection**: service URL, site id, agent token (minted on the site's *Agent tokens* page). Connect.
-2. **Control**: turn *Telemetry only* off (otherwise the site only reports and never accepts tasks).
+2. **Hardware**: on the service, open the site's *Hardware* window and bind each part (mount, camera, filter
+   wheel, focuser, enclosure, power switch, sequencer) to the device N.I.N.A. lists for it. For the wheel, name
+   the slots as the site calls its filters, in the wheel's order. Nothing is driven until this is done; the
+   plugin's **Hardware** line shows what is bound. Connect the equipment in N.I.N.A. first so it is all listed.
+3. **Control**: turn *Telemetry only* off (otherwise the site only reports and never accepts tasks).
    Turn **Tasks run by the sequence** on. Tasks are now accepted and queued, and wait for your sequence.
-3. **Frames**: leave *Share saved frames* on. Every frame N.I.N.A. saves is announced and uploaded when
+4. **Frames**: leave *Share saved frames* on. Every frame N.I.N.A. saves is announced and uploaded when
    the service asks; your own files are never touched.
-4. **Logs**: leave *Ship logs* and *N.I.N.A.'s log too* on. Lines go to the service on their own
+5. **Logs**: leave *Ship logs* and *N.I.N.A.'s log too* on. Lines go to the service on their own
    connection and are kept with the night. *Level sent* at info is right for normal use.
-5. Press **Install template** in the Control section. This writes *Telescope Control observe* into
+6. Press **Install template** in the Control section. This writes *Telescope Control observe* into
    N.I.N.A.'s template folder. It appears in the sequencer's template panel (restart N.I.N.A. if it
    does not).
 
@@ -166,7 +170,13 @@ Outside a task the container never runs, so it is safe anywhere.
 | Nothing in the service's log page | *Ship logs* off, or the plugin has not connected since it was turned on |
 | A request for 2×2 is refused by the service | the camera was not connected when the plugin last declared it, or N.I.N.A. lists no such mode; connect the camera and the declaration follows |
 | Frames come back *refused: binned 1×1* | an older plugin ignored the mode; this one reads out in it |
-| The dome or roof shows nothing on the service | N.I.N.A.'s dome is not connected, or the site's assembly has no roof, clamshell or dome part; the plugin binds the site's first enclosure |
+| The dome or roof shows nothing on the service | N.I.N.A.'s dome is not connected, or the site's enclosure is not bound to it in the *Hardware* window |
+| Nothing is driven after updating; the site lists its parts as *undriven* | parts are bound on the service now: bind each one once in the site's *Hardware* window |
+| A set comes back *unbound*, or a task waits with *nobody drives its instrument* | that part is bound to nothing, or to a device N.I.N.A. no longer has chosen (its binding reads *missing*): bind it again |
+| A part's binding reads *missing* after changing a driver in N.I.N.A. | another driver is another device to the service; bind the part to the new one |
+| A task fails on a filter the wheel has | the wheel's binding names its slots; the request must use the site's names, in the Hardware window, not N.I.N.A.'s |
+| An outlet is missing, or outlet numbers are off by some | only the hub's on/off switches are outlets, counted in the hub's order; dimmers and gauges are skipped |
+| An outlet cycled from the service never came back | it feeds the computer N.I.N.A. runs on; the plugin went off with it. Cycle that one at the switch |
 | A park or a roof command shows *timeout* on the service although it worked | the plugin is older than the command records (update it), or the move took over three minutes, which is the service's own limit |
 | The cooler cannot be set from the service | N.I.N.A.'s camera driver takes no temperature (`CanSetTemperature`), the camera is not connected, or the plugin is in telemetry-only mode |
 | The cooler reads *on* while N.I.N.A. is warming the camera | the warm-up was started in N.I.N.A.'s camera panel, which a plugin cannot see; one asked for from the service reads *warming* |

@@ -252,6 +252,31 @@ public abstract class SiteAgent {
     /// </summary>
     protected virtual Task<StateMsg?> StateAsync(CancellationToken cancellationToken) => Task.FromResult<StateMsg?>(null);
 
+    /// <summary>
+    /// Which agent of the site this connection is (v12, from <c>welcome</c>): the <c>agent</c> of the manifest's
+    /// bindings that are this agent's own. Empty before the first welcome.
+    /// </summary>
+    public string AgentKey { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// Say what this agent reaches now (v12): the whole list, bound or not. An agent that lists the
+    /// <see cref="Endpoint.Capability"/> capability sends it after every manifest and again when the list changes;
+    /// what it then reports under an endpoint's key is put on the part the endpoint is bound to.
+    /// </summary>
+    public Task ReportEndpointsAsync(IEnumerable<Endpoint> endpoints) => SendAsync(new EndpointsMsg { Endpoints = endpoints.ToList() });
+
+    /// <summary>What this agent reaches now, for an agent that reports endpoints (v12); null for one that addresses the site's entities itself.</summary>
+    protected virtual IReadOnlyList<Endpoint>? EndpointsNow() => null;
+
+    /// <summary>
+    /// Show which physical thing an endpoint is (v12): something harmless a person at the hardware can see. Throw
+    /// <see cref="NotSupportedException"/> for one that has no such thing; any exception is said in an event.
+    /// </summary>
+    protected virtual Task OnIdentifyAsync(string endpoint, CancellationToken cancellationToken) => throw new NotSupportedException("this agent has no way to show which thing it is");
+
+    /// <summary>Whether a task handed over is this agent's to run. One that is not is left alone, unanswered: the service hands it to whoever drives its instrument.</summary>
+    protected virtual bool IsMine(ObservationTask task) => true;
+
     /// <summary>The site's entities arrived or changed. <see cref="Manifest"/> is already set.</summary>
     protected virtual Task OnManifestAsync(Manifest manifest, CancellationToken cancellationToken) => Task.CompletedTask;
 
@@ -504,6 +529,13 @@ public abstract class SiteAgent {
 
         var hello = new Hello { Agent = Name, Version = Version, Protocol = ProtocolJson.Version, Capabilities = capabilities, Entities = Entities().ToList() };
         await SendRawAsync(ws, hello, ct).ConfigureAwait(false);
+
+        // what this agent reaches goes out with the hello, ahead of everything the outage swallowed: the backlog says
+        // its values under endpoints' keys, and the service can only put them on their parts once it knows the keys
+        if (EndpointsNow() is { } reached) {
+            await SendRawAsync(ws, new EndpointsMsg { Endpoints = reached.ToList() }, ct).ConfigureAwait(false);
+        }
+
         int waiting;
 
         lock (gate) {
@@ -844,6 +876,7 @@ public abstract class SiteAgent {
         switch (message) {
             case Welcome w:
                 ServerTimeOffset = w.ServerTime - Now();
+                AgentKey = w.Agent;
                 Manifest = w.Manifest;
                 // bind before anyone waiting on Ready (the publish loop, tasks, hosts) proceeds
                 await OnManifestAsync(Manifest, ct).ConfigureAwait(false);
@@ -861,6 +894,22 @@ public abstract class SiteAgent {
             case ManifestUpdate m:
                 Manifest = m.Manifest;
                 await OnManifestAsync(Manifest, ct).ConfigureAwait(false);
+                break;
+
+            case Identify identify:
+                _ = Task.Run(async () => {
+                    try {
+                        await OnIdentifyAsync(identify.Endpoint, ct).ConfigureAwait(false);
+                    } catch (NotSupportedException e) {
+                        await EventAsync($"{identify.Endpoint}: {e.Message}", Level.Warn).ConfigureAwait(false);
+                    } catch (Exception e) {
+                        await EventAsync($"{identify.Endpoint}: could not be shown: {e.Message}", Level.Warn).ConfigureAwait(false);
+                    }
+                }, CancellationToken.None);
+                break;
+
+            case TaskAssign assign when !IsMine(assign.Task):
+                Log(Level.Info, $"task {assign.Task.Id} ({assign.Task.Name}) is for an instrument this agent does not drive; left to whoever does");
                 break;
 
             case TaskAssign assign:

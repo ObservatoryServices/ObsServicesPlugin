@@ -111,6 +111,23 @@ public static class Channels {
         return ax == by && ax >= 1 && ax <= MaxBinning ? ax : null;
     }
 
+    // ---- power switches (v11) --------------------------------------------------------------------
+
+    /// <summary>What an outlet is reported as and set to. Mirrors <c>telescope_protocol::power</c>.</summary>
+    public const string PowerOn = "on";
+
+    public const string PowerOff = "off";
+
+    /// <summary>Only ever asked for: off, a wait, and on again. Answered <c>accepted</c>, then <c>done</c> once it is on.</summary>
+    public const string PowerCycle = "cycle";
+
+    /// <summary>The property of a power switch that is its outlet <paramref name="n"/> (from 1): <c>outlet_3</c>.</summary>
+    public static string PowerOutlet(int n) => $"outlet_{n}";
+
+    /// <summary>Which outlet a property is, when it is one.</summary>
+    public static int? PowerOutletOf(string property) =>
+        property.StartsWith("outlet_", StringComparison.Ordinal) && int.TryParse(property.AsSpan(7), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) && n >= 1 ? n : null;
+
     // ---- enclosures (roofs, clamshells, domes), filter wheels, focusers -------------------------
 
     /// <summary>

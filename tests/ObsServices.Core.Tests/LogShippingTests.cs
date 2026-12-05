@@ -40,6 +40,7 @@ public class LogShippingTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 agent.LogShipper!.Interval = TimeSpan.FromMilliseconds(300);
 
                 spool.Write(LogLevel.Info, "nina.sequence", "exposing M 34", task: "not-a-task");
@@ -112,6 +113,7 @@ public class LogShippingTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 var response = await ServerFixture.Admin.PostAsJsonAsync($"/api/sites/{siteId}/logs/level", new { source = "nina", level = "debug", minutes = 1 });
                 Assert.That((int)response.StatusCode, Is.EqualTo(409));
                 Assert.That(await response.Content.ReadAsStringAsync(), Does.Contain("does not ship logs"));

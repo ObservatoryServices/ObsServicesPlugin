@@ -129,8 +129,128 @@ public sealed class EnclosureInfo {
     public string? Azimuth { get; set; }
 }
 
+/// <summary>One outlet of a power switch (v11), as the site has it wired.</summary>
+public sealed class OutletInfo {
+    /// <summary>Its number on the switch, from 1.</summary>
+    public int Outlet { get; set; }
+
+    /// <summary>The switch's property that is this outlet (<c>outlet_3</c>): reported <c>on</c> or <c>off</c>, set to switch it, set <c>cycle</c> for off, a wait and on again.</summary>
+    public string Property { get; set; } = string.Empty;
+
+    /// <summary>What the site calls it, when it has said.</summary>
+    public string? Name { get; set; }
+
+    /// <summary>The entities it feeds, when the site has said.</summary>
+    public List<string> Feeds { get; set; } = new();
+
+    /// <summary>Off would cut the way back (it feeds the agent's own computer, or the network): it may be cycled and is never switched off from afar. An agent refuses <c>off</c> for it too.</summary>
+    public bool Critical { get; set; }
+}
+
+/// <summary>A power switch of the site (v11): a part with outlets, whatever it is.</summary>
+public sealed class PowerInfo {
+    public string Entity { get; set; } = string.Empty;
+
+    public List<OutletInfo> Outlets { get; set; } = new();
+}
+
+/// <summary>How an endpoint is told from every other (v12), strongest first.</summary>
+public enum IdentityBy {
+    /// <summary>The device's own serial number: the same on any port of any computer.</summary>
+    Serial,
+    /// <summary>Where it is on the network (a MAC, a host and port, an Alpaca unique id).</summary>
+    Network,
+    /// <summary>Which USB port it is plugged into: good until a cable moves.</summary>
+    Usb,
+    /// <summary>What the driver calls it (an ASCOM ProgID): changes with a reinstall.</summary>
+    Driver,
+    /// <summary>Its place in something else (outlet 3 of a switch).</summary>
+    Position,
+}
+
+public sealed record Identity(IdentityBy By, string Value);
+
+/// <summary>
+/// One controllable or readable thing an agent's software reaches (v12), as it found it. The agent lists every one,
+/// bound or not; the site keeps which part each is bound to and says it back in <see cref="Manifest.Bindings"/>.
+/// Values are reported under <see cref="Key"/> where an entity id stands in a state message.
+/// </summary>
+public sealed class Endpoint {
+    /// <summary>The agent's own stable name for it, unique among its endpoints. Never an identity by itself.</summary>
+    public string Key { get; set; } = string.Empty;
+
+    /// <summary>One of <see cref="Roles"/>.</summary>
+    public string Role { get; set; } = string.Empty;
+
+    /// <summary>What the driver calls it, for a person to read.</summary>
+    public string Label { get; set; } = string.Empty;
+
+    /// <summary>Every identifying fact the agent could read.</summary>
+    public List<Identity> Identity { get; set; } = new();
+
+    /// <summary>What its positions are called by the driver, in order: a wheel's filters, a switch's outlets.</summary>
+    public List<string> Slots { get; set; } = new();
+
+    /// <summary>Facts that help tell it from its siblings and match it to a part: <c>sensor_w</c>, <c>sensor_h</c>, <c>pixel_um</c>, <c>outlets</c>, <c>model</c>.</summary>
+    public Dictionary<string, Value> Facts { get; set; } = new();
+
+    /// <summary>Whether it answers now. One that was seen and is gone may still be listed, absent.</summary>
+    public bool Present { get; set; } = true;
+
+    public const string Mount = "mount";
+    public const string Camera = "camera";
+    public const string Focuser = "focuser";
+    public const string FilterWheel = "filter_wheel";
+    public const string Rotator = "rotator";
+    public const string Enclosure = "enclosure";
+    public const string PowerSwitch = "power_switch";
+    public const string Sequencer = "sequencer";
+    public const string Weather = "weather";
+    public const string Safety = "safety";
+    public const string Guider = "guider";
+
+    public static readonly string[] Roles = { Mount, Camera, Focuser, FilterWheel, Rotator, Enclosure, PowerSwitch, Sequencer, Weather, Safety, Guider };
+
+    /// <summary>The capability an agent lists in <c>hello</c> when it reports endpoints.</summary>
+    public const string Capability = "endpoints";
+
+    // the service's limits (telescope_protocol::endpoints): a list that breaks one is not taken at all
+    public const int MaxKey = 200;
+    public const int MaxLabel = 120;
+    public const int MaxSlots = 32;
+    public const int MaxSlotName = 60;
+}
+
+/// <summary>One binding, as the manifest says it (v12): this part is driven through this endpoint of this agent.</summary>
+public sealed class BindingInfo {
+    public string Entity { get; set; } = string.Empty;
+
+    /// <summary>Which agent of the site (its key: the agent token it connects with).</summary>
+    public string Agent { get; set; } = string.Empty;
+
+    public string Endpoint { get; set; } = string.Empty;
+
+    /// <summary>
+    /// What the site calls the endpoint's slots, in the endpoint's own order (a wheel's filters): the agent uses these
+    /// names in everything it says of the part. Empty: the driver's names stand.
+    /// </summary>
+    public List<string> Slots { get; set; } = new();
+}
+
 /// <summary>What a site is made of, as the agent needs to see it. Arrives in <c>welcome</c>.</summary>
 public sealed class Manifest {
+    /// <summary>The site's power switches (v11) with what each outlet feeds.</summary>
+    public List<PowerInfo> Power { get; set; } = new();
+
+    /// <summary>Which part is driven through which endpoint of which agent (v12), as the site has it.</summary>
+    public List<BindingInfo> Bindings { get; set; } = new();
+
+    /// <summary>The power switch an entity is, when it is one.</summary>
+    public PowerInfo? PowerSwitch(string entity) => Power.FirstOrDefault(p => p.Entity == entity);
+
+    /// <summary>The part an endpoint of the agent <paramref name="agent"/> is bound to.</summary>
+    public BindingInfo? BoundTo(string agent, string endpoint) => Bindings.FirstOrDefault(b => b.Agent == agent && b.Endpoint == endpoint);
+
     public List<Entity> Entities { get; set; } = new();
 
     public List<InstrumentInfo> Instruments { get; set; } = new();

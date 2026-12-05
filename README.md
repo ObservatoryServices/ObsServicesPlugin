@@ -42,9 +42,10 @@ tests/ObsServicesPlugin.Tests N.I.N.A.-hosted tests; need the Windows desktop ru
    site's *Agent tokens* window, then Connect (or tick *Connect when N.I.N.A. starts*). Settings are per profile.
    The plugin starts in **telemetry only** mode: the service sees the rig but tasks come back as `skipped` and
    commands are refused in their ack. Untick it to allow remote observations and commands; the switch is live.
-2. The plugin opens the agent socket. The service answers with the site's manifest; the agent binds the chosen
-   instrument's mount and camera, the filter wheel and focuser mated under that mount, and the site's first
-   enclosure (roof, clamshell or dome, named by the manifest).
+2. The plugin opens the agent socket and tells the service what N.I.N.A. reaches: one **endpoint** for each device
+   chosen in the equipment tab. In the site's *Hardware* window a person binds each part of the site to one of
+   them, once; the manifest then says which parts are this plugin's, and it drives those and no others (see
+   *Hardware: endpoints and bindings* below).
 3. Every state interval it publishes what N.I.N.A.'s mediators report: the mount's axis angles (the twin's
    joints: hour angle and declination, or on a German equatorial the flipped pose past the pole when N.I.N.A.
    reports the tube west of the pier), `pier_side`, mode, sky RA and Dec, camera state and temperature, filter,
@@ -204,8 +205,8 @@ sequence decides, as for everything else.
 
 What stands between the telescope and the sky is one thing to the service, whatever it is built like: the welcome's
 manifest names the site's **enclosures**, each with the joints that open it and, for a dome, the property that is its
-bearing. The plugin binds N.I.N.A.'s dome to the first one by role (a roll-off roof driver is a dome with a shutter
-in ASCOM), falling back to a component with a `roof…` joint on an older server. It reports the enclosure's **`state`**
+bearing. N.I.N.A.'s dome (a roll-off roof driver is a dome with a shutter in ASCOM) is the enclosure it is bound to
+in the site's *Hardware* window. It reports the enclosure's **`state`**
 from the shutter status, `closed`, `opening`, `open`, `closing`, or `error` for a fault, and for a dome its azimuth,
 `slewing`, `following` (N.I.N.A.'s own following counts), `at_park` and `at_home`. It never reports the joints that
 open it: the service poses the twin from the state, so the old "roof open joint" setting is gone. A `set` of
@@ -240,6 +241,52 @@ the profile says none), is answered at once, and the cooler reads `off` when it 
 reported is the one held before, and the driver is given it back afterwards so `on` returns to it. Setting on or off
 ends a warm-up. A warm-up started from N.I.N.A.'s own camera panel cannot be seen by a plugin and reads `on` until
 the cooler switches off. `temperature_c` is what the sensor measures and is never set.
+
+## Hardware: endpoints and bindings (protocol v12)
+
+Which of the site's parts is which device is decided on the service, by a person, not in the plugin. The plugin's
+*Instrument* and *Sequencer* settings are gone, and so is every guess (the first instrument, the first enclosure).
+
+- **Endpoints.** On connecting, and again whenever it changes, the plugin sends the list of what N.I.N.A. reaches:
+  the mount, camera, filter wheel, focuser, dome, switch hub and the Advanced Sequencer, one each, since N.I.N.A.
+  holds one device of each kind. An endpoint's key is its kind and N.I.N.A.'s device id (`camera:ASCOM.…`), so
+  choosing another driver makes another endpoint. A device that is chosen and not connected is listed as absent.
+  Each carries a label, what identifies it, and facts that help match it (the camera's sensor size and pixel size,
+  the wheel's slot names, the hub's outlet count).
+- **Bindings.** In the site's *Hardware* window each part is bound to an endpoint; the service offers the obvious
+  ones. The manifest carries the bindings, and the plugin drives exactly the parts bound to its own endpoints. What
+  it reports goes out under the endpoint's key and the service puts it on the bound part. The options page shows
+  what is bound under **Hardware**.
+- **Bound to nothing.** A device no part is bound to is listed and left alone: no state on the site, no sets, and a
+  command for that kind of thing is answered `unsupported`. **After updating to this version nothing is driven
+  until each part has been bound once.**
+- **Filter names are the site's.** A wheel's binding names its slots by position. The plugin reports the filter,
+  takes sets and runs tasks by the site's names and asks N.I.N.A. for its own name of the same slot, so the two no
+  longer have to be spelled alike. *Run next observation* does the same.
+- **Identify.** *Identify* in the Hardware window moves the thing so you can see which it is: a filter wheel goes
+  one slot on and back, a focuser 50 steps out and back. Other kinds are not moved. Refused in telemetry-only mode
+  and while a task runs.
+- **Several agents.** A site can have more than one agent (two N.I.N.A.s, or N.I.N.A. beside another program), each
+  with its own token. A set goes to whoever drives the part and a task to whoever drives its instrument's mount; a
+  command goes to all, and this plugin answers `unsupported` for what it does not drive.
+
+Limits. N.I.N.A. gives a plugin a device's driver id and nothing of its serial number or USB port, so most
+identities are weak: two cameras of one driver cannot be told apart by the service, and a swapped unit is not
+noticed. An Alpaca device's unique id is the exception. State kept through an outage is keyed by endpoint; if the
+device chosen changed meanwhile, the service cannot place it.
+
+## Power switches (protocol v11)
+
+N.I.N.A.'s **switch hub** is the endpoint for a power-switch part. Its outlets are the hub's writable switches that
+are off or on (0 to 1), in the hub's order: outlet 1 of the part is the first of them. Dimmers and gauges (a dew
+heater's power, a voltage) are not outlets. Each is reported as `outlet_n` = `on` or `off`, and takes a set of `on`,
+`off` or `cycle` (off, five seconds, on again; `accepted` when taken, `done` once it is back on). An outlet the hub
+does not have is declared not writable.
+
+The service refuses `off` for an outlet the site marks critical, and the plugin refuses it too. `cycle` is allowed
+on any outlet: who may do what is the site's to decide. Mind that an outlet feeding the computer N.I.N.A. runs on
+will go off and not come back, because the plugin goes with it. A web power switch with no N.I.N.A. driver is not
+driven by this plugin; it needs an agent of its own on the site.
 
 ## Logs (protocol v8)
 

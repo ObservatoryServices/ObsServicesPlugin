@@ -1,5 +1,6 @@
 using NINA.Equipment.Interfaces;
 using NINA.Equipment.Interfaces.Mediator;
+using NINA.Profile.Interfaces;
 using ObsServices.Core.Devices;
 
 namespace ObsServicesPlugin.Nina;
@@ -11,10 +12,14 @@ namespace ObsServicesPlugin.Nina;
 /// </summary>
 public sealed class NinaRoof : IRoofDevice {
     private readonly IDomeMediator dome;
+    private readonly IProfileService? profiles;
 
-    public NinaRoof(IDomeMediator dome) {
+    public NinaRoof(IDomeMediator dome, IProfileService? profiles = null) {
         this.dome = dome;
+        this.profiles = profiles;
     }
+
+    public EndpointInfo? Endpoint => NinaEndpoint.Of(dome.GetInfo(), () => dome.GetDevice() as IDevice, profiles?.ActiveProfile?.DomeSettings?.Id);
 
     public bool Connected => dome.GetInfo()?.Connected == true;
 
