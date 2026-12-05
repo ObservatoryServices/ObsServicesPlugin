@@ -72,6 +72,7 @@ public class ImageTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 var cam = agent.CameraEntity!;
 
                 // the declaration reached the instrument: the square modes, and that a part may be asked
@@ -146,6 +147,7 @@ public class ImageTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 var cam = agent.CameraEntity!;
 
                 // the cooler is reported, and the declaration says it can be set
@@ -224,6 +226,7 @@ public class ImageTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 Assert.That(agent.CameraEntity, Is.Not.Null, "a camera entity to announce from, bound or declared");
 
                 // two exposures through a task: the camera reads out, the hook announces, the service grants, the agent uploads
@@ -336,6 +339,7 @@ public class ImageTests {
             using (var cts = new CancellationTokenSource()) {
                 var run = first.RunAsync(cts.Token);
                 await first.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await first.BindAsync();
                 hash = await first.AnnounceFrameAsync(fits, new FrameInfo { Kind = ImageKind.Light, CapturedAt = Timestamp.Now(), ExposureS = 1 });
                 await WaitFor(async () => (await ServerFixture.Admin.GetAsync($"/api/sites/{siteId}/images/{hash}")).IsSuccessStatusCode ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(10), "announced");
                 await Task.Delay(500);
@@ -377,6 +381,7 @@ public class ImageTests {
 
             try {
                 await second.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await second.BindAsync();
                 await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "fetched through the inventory");
                 await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{lost.Hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "the lost announcement was made again and the frame fetched");
                 await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{old.Hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "the rebuilt announcement too");

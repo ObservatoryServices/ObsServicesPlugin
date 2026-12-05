@@ -41,7 +41,7 @@ public class ProtocolTests {
         var root = doc.RootElement;
 
         Assert.That(root.GetProperty("type").GetString(), Is.EqualTo("hello"));
-        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(10));
+        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(12));
         Assert.That(root.GetProperty("entities")[0].GetProperty("kind").GetString(), Is.EqualTo("device"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("type").GetString(), Is.EqualTo("number"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("unit").GetString(), Is.EqualTo("C"));
@@ -178,7 +178,7 @@ public class ProtocolTests {
 
         var minimal = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"x","ra_deg":0,"dec_deg":0},"program":{"id":"p","format":"python.script"}}""");
         Assert.That((minimal.Task.Program!.Revision, minimal.Task.Program.Sha256, minimal.Task.Program.Body), Is.EqualTo((0L, "", (string?)null)));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
     }
 
     [Test]
@@ -205,7 +205,7 @@ public class ProtocolTests {
         Assert.That(Images.IsHash(new string('A', 64)), Is.False, "lowercase only");
         Assert.That(ImageKindExtensions.ParseImageKind("DARKFLAT"), Is.EqualTo(ImageKind.Dark));
         Assert.That(ImageKindExtensions.ParseImageKind("SNAPSHOT"), Is.EqualTo(ImageKind.Other));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
     }
 
     [Test]
@@ -276,7 +276,7 @@ public class ProtocolTests {
         Assert.That(Logs.Covers("plugin", "plugin.camera"), Is.True);
         Assert.That(Logs.Covers("plugin", "plugins"), Is.False);
         Assert.That(Logs.Capability, Is.EqualTo("logs"));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
     }
 
     [Test]
@@ -327,7 +327,7 @@ public class ProtocolTests {
         Assert.That((p["binning"], p["roi"]), Is.EqualTo(("2", "100,50,800,600")));
         assign.Task.Sequence[1].Binning = 4;
         Assert.That(TaskPlan.ParametersOf(assign.Task).ContainsKey("binning"), Is.False, "two modes in one task: no single answer");
-        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
     }
 
     /// <summary>v10: the manifest names the site's enclosures, each with the joints that open it and, for a dome, its bearing property.</summary>
@@ -344,7 +344,52 @@ public class ProtocolTests {
         Assert.That(Channels.RoofStates, Is.EqualTo(new[] { "closed", "opening", "open", "closing", "error" }));
         Assert.That((Channels.EnclosureSlewing, Channels.EnclosureFollowing, Channels.EnclosureAtPark, Channels.EnclosureAtHome), Is.EqualTo(("slewing", "following", "at_park", "at_home")));
         Assert.That(ObservatoryAgent.RoofStateOf(RoofActivity.Unknown), Is.EqualTo("error"), "not knowing is not closed");
-        Assert.That(ProtocolJson.Version, Is.EqualTo(10));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
+    }
+
+    /// <summary>v11: the manifest lists every outlet of every power switch with what the site says it feeds.</summary>
+    [Test]
+    public void TheManifestListsPowerSwitchesV11() {
+        var welcome = (Welcome)ProtocolJson.DecodeDown("""{"type":"welcome","site_id":"s","server_time":1,"manifest":{"entities":[],"instruments":[],"power":[{"entity":"sw","outlets":[{"outlet":1,"property":"outlet_1","name":"camera","feeds":["cam"]},{"outlet":2,"property":"outlet_2","name":"site computer","critical":true},{"outlet":3,"property":"outlet_3"}]}]}}""");
+        var sw = welcome.Manifest.PowerSwitch("sw")!;
+        Assert.That(sw.Outlets.Select(o => (o.Outlet, o.Property, o.Name, o.Critical)), Is.EqualTo(new[] { (1, "outlet_1", (string?)"camera", false), (2, "outlet_2", (string?)"site computer", true), (3, "outlet_3", (string?)null, false) }));
+        Assert.That(sw.Outlets[0].Feeds, Is.EqualTo(new[] { "cam" }));
+        Assert.That(welcome.Manifest.PowerSwitch("cam"), Is.Null);
+        Assert.That((Channels.PowerOn, Channels.PowerOff, Channels.PowerCycle, Channels.PowerOutlet(3)), Is.EqualTo(("on", "off", "cycle", "outlet_3")));
+        Assert.That((Channels.PowerOutletOf("outlet_12"), Channels.PowerOutletOf("outlet_0"), Channels.PowerOutletOf("outlet_x"), Channels.PowerOutletOf("state")), Is.EqualTo(((int?)12, (int?)null, (int?)null, (int?)null)));
+    }
+
+    /// <summary>v12: an agent says what it reaches, the manifest says what each is bound to, the welcome says which agent this is.</summary>
+    [Test]
+    public void EndpointsAndBindingsAreV12() {
+        var up = new EndpointsMsg {
+            Endpoints = {
+                new Endpoint { Key = "camera:ASCOM.X.Camera", Role = Endpoint.Camera, Label = "X camera", Identity = { new Identity(IdentityBy.Network, "uid-1"), new Identity(IdentityBy.Driver, "ASCOM.X.Camera") }, Facts = { ["sensor_w"] = 6248, ["model"] = "X" } },
+                new Endpoint { Key = "filter_wheel:w", Role = Endpoint.FilterWheel, Slots = { "Filter 1", "Filter 2" }, Present = false },
+            },
+        };
+        using var doc = JsonDocument.Parse(ProtocolJson.Encode(up));
+        var root = doc.RootElement;
+        Assert.That(root.GetProperty("type").GetString(), Is.EqualTo("endpoints"));
+        var cam = root.GetProperty("endpoints")[0];
+        Assert.That((cam.GetProperty("key").GetString(), cam.GetProperty("role").GetString(), cam.GetProperty("present").GetBoolean()), Is.EqualTo(("camera:ASCOM.X.Camera", "camera", true)));
+        Assert.That(cam.GetProperty("identity").EnumerateArray().Select(i => (i.GetProperty("by").GetString(), i.GetProperty("value").GetString())), Is.EqualTo(new[] { ("network", "uid-1"), ("driver", "ASCOM.X.Camera") }));
+        Assert.That((cam.GetProperty("facts").GetProperty("sensor_w").GetDouble(), cam.GetProperty("facts").GetProperty("model").GetString()), Is.EqualTo((6248.0, "X")));
+        Assert.That(root.GetProperty("endpoints")[1].GetProperty("slots").EnumerateArray().Select(x => x.GetString()), Is.EqualTo(new[] { "Filter 1", "Filter 2" }));
+        Assert.That(root.GetProperty("endpoints")[1].GetProperty("present").GetBoolean(), Is.False);
+        Assert.That(((EndpointsMsg)ProtocolJson.DecodeUp(ProtocolJson.Encode(up))).Endpoints[0].Identity[0], Is.EqualTo(new Identity(IdentityBy.Network, "uid-1")));
+        Assert.That(Endpoint.Roles, Is.EqualTo(new[] { "mount", "camera", "focuser", "filter_wheel", "rotator", "enclosure", "power_switch", "sequencer", "weather", "safety", "guider" }));
+        Assert.That(Endpoint.Capability, Is.EqualTo("endpoints"));
+
+        var welcome = (Welcome)ProtocolJson.DecodeDown("""{"type":"welcome","site_id":"s","server_time":1,"agent":"tok-7","manifest":{"entities":[],"instruments":[],"bindings":[{"entity":"fw","agent":"tok-7","endpoint":"filter_wheel:w","slots":["L","R"]},{"entity":"cam","agent":"other","endpoint":"camera:c"}]}}""");
+        Assert.That(welcome.Agent, Is.EqualTo("tok-7"));
+        Assert.That(welcome.Manifest.BoundTo("tok-7", "filter_wheel:w")!.Slots, Is.EqualTo(new[] { "L", "R" }));
+        Assert.That(welcome.Manifest.BoundTo("tok-7", "camera:c"), Is.Null, "another agent's");
+        var before = (Welcome)ProtocolJson.DecodeDown("""{"type":"welcome","site_id":"s","server_time":1,"manifest":{"entities":[],"instruments":[]}}""");
+        Assert.That((before.Agent, before.Manifest.Bindings.Count, before.Manifest.Power.Count), Is.EqualTo((string.Empty, 0, 0)), "a service before v12");
+
+        var identify = ProtocolJson.DecodeDown("""{"type":"identify","endpoint":"filter_wheel:w"}""");
+        Assert.That(((Identify)identify).Endpoint, Is.EqualTo("filter_wheel:w"));
     }
 
     [Test]

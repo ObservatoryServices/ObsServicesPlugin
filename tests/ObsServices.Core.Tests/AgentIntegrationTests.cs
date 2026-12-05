@@ -17,14 +17,16 @@ internal sealed class TestAgent : ObservatoryAgent {
     public FakeRoof Roof { get; }
     public FakeFocuser Focuser { get; }
     public FakeSequencerHost? Sequencer { get; }
+    public FakePowerSwitch Power { get; }
     public List<string> Logged { get; } = new();
     public List<string> Released { get; } = new();
 
     /// <summary>Leave grants unanswered, to leave frames in the spool for a later agent to pick up.</summary>
     public bool IgnoreGrants { get; set; }
 
-    private TestAgent(string baseUrl, string siteId, string token, FakeClock clock, FakeMount mount, FakeCamera camera, FakeFilterWheel wheel, FakeRoof roof, FakeFocuser focuser, FakeSequencerHost? sequencer, ObservatoryAgentOptions? options)
-        : base(baseUrl, siteId, token, new DeviceSet { Mount = mount, Camera = camera, FilterWheel = wheel, Roof = roof, Focuser = focuser, Sequencer = sequencer }, options) {
+    private TestAgent(string baseUrl, string siteId, string token, FakeClock clock, FakeMount mount, FakeCamera camera, FakeFilterWheel wheel, FakeRoof roof, FakeFocuser focuser, FakeSequencerHost? sequencer, FakePowerSwitch power, ObservatoryAgentOptions? options)
+        : base(baseUrl, siteId, token, new DeviceSet { Mount = mount, Camera = camera, FilterWheel = wheel, Roof = roof, Focuser = focuser, Sequencer = sequencer, Power = power }, options) {
+        Power = power;
         Clock = clock;
         Mount = mount;
         Camera = camera;
@@ -38,7 +40,7 @@ internal sealed class TestAgent : ObservatoryAgent {
     public static TestAgent Create(string baseUrl, string siteId, string token, double latDeg, double lonDeg, ObservatoryAgentOptions? options = null, bool withSequencer = false, string? spoolDir = null) {
         var clock = new FakeClock();
         var camera = new FakeCamera(clock);
-        var agent = new TestAgent(baseUrl, siteId, token, clock, new FakeMount(clock, latDeg, lonDeg), camera, new FakeFilterWheel(clock, "L", "R", "G", "B", "Ha"), new FakeRoof(clock), new FakeFocuser(), withSequencer ? new FakeSequencerHost(clock) : null, options);
+        var agent = new TestAgent(baseUrl, siteId, token, clock, new FakeMount(clock, latDeg, lonDeg), camera, new FakeFilterWheel(clock, "L", "R", "G", "B", "Ha"), new FakeRoof(clock), new FakeFocuser(), withSequencer ? new FakeSequencerHost(clock) : null, new FakePowerSwitch(clock), options);
 
         if (spoolDir != null) {
             // the host's image-saved hook: every frame the camera reads out is announced through the spool
@@ -47,6 +49,68 @@ internal sealed class TestAgent : ObservatoryAgent {
         }
 
         return agent;
+    }
+
+    /// <summary>
+    /// Bind this agent's devices to the site's parts as a person would in the Hardware window (protocol v12: the agent
+    /// only says what it reaches): its mount to <paramref name="instrument"/> (the site's first by default), its camera,
+    /// wheel and focuser to the parts of their kind under that mount, and its roof, switch and sequencer to the site's
+    /// first of each. Returns once the manifest that says so has arrived.
+    /// </summary>
+    public async Task BindAsync(string? instrument = null, IReadOnlyList<string>? slots = null, HttpClient? http = null, bool takeOver = true) {
+        http ??= ServerFixture.Admin;
+        await Ready.WaitAsync(TimeSpan.FromSeconds(10));
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        System.Text.Json.Nodes.JsonNode hw;
+        System.Text.Json.Nodes.JsonNode? me;
+
+        while (true) {
+            hw = await ServerFixture.GetAsync(http, $"/api/sites/{SiteId}/hardware");
+            me = hw["agents"]!.AsArray().FirstOrDefault(a => a!["key"]!.GetValue<string>() == AgentKey);
+
+            if (me?["endpoints"]?.AsArray().Count > 0 || DateTime.UtcNow > deadline) {
+                break;
+            }
+
+            await Task.Delay(50);
+        }
+
+        NUnit.Framework.Assert.That(me?["endpoints"]?.AsArray().Count > 0, NUnit.Framework.Is.True, $"the service lists what this agent reaches: {hw.ToJsonString()}");
+        var mount = instrument ?? Manifest.Instruments.FirstOrDefault()?.Mount;
+        var mine = mount == null ? new HashSet<string>() : Manifest.Under(mount).Select(e => e.Id).Append(mount).ToHashSet();
+        var free = me!["endpoints"]!.AsArray().GroupBy(e => e!["role"]!.GetValue<string>()).ToDictionary(g => g.Key, g => g.First()!["key"]!.GetValue<string>());
+        var bound = 0;
+
+        foreach (var part in hw["parts"]!.AsArray()) {
+            var role = part!["role"]!.GetValue<string>();
+            var entity = part["entity"]!.GetValue<string>();
+
+            if (!free.TryGetValue(role, out var key) || (role is not (Endpoint.Enclosure or Endpoint.PowerSwitch or Endpoint.Sequencer) && !mine.Contains(entity))) {
+                continue;
+            }
+
+            if (!takeOver && part["binding"] != null && part["binding"]!["agent"]?.GetValue<string>() != AgentKey) {
+                // another agent of the site drives it
+                continue;
+            }
+
+            free.Remove(role);
+            bound++;
+
+            if (part["binding"]?["agent"]?.GetValue<string>() == AgentKey && part["binding"]?["endpoint"]?.GetValue<string>() == key) {
+                continue;
+            }
+
+            object body = role == Endpoint.FilterWheel && slots != null ? new { agent = AgentKey, endpoint = key, slots } : new { agent = AgentKey, endpoint = key };
+            var r = await System.Net.Http.Json.HttpClientJsonExtensions.PutAsJsonAsync(http, $"/api/sites/{SiteId}/hardware/bindings/{entity}", body);
+            NUnit.Framework.Assert.That(r.IsSuccessStatusCode, NUnit.Framework.Is.True, $"bind {role} -> {(int)r.StatusCode}: {await r.Content.ReadAsStringAsync()}");
+        }
+
+        while (Binding.BoundEntities.Count() < bound && DateTime.UtcNow < deadline) {
+            await Task.Delay(50);
+        }
+
+        NUnit.Framework.Assert.That(Binding.BoundEntities.Count(), NUnit.Framework.Is.GreaterThanOrEqualTo(bound), "the manifest told the agent what it is bound to");
     }
 
     protected override Task OnImageGrantAsync(ObsServices.Core.Protocol.ImageGrant grant) => IgnoreGrants ? Task.CompletedTask : base.OnImageGrantAsync(grant);
@@ -126,6 +190,7 @@ public class AgentIntegrationTests {
             try {
                 await agent.Connected.WaitAsync(TimeSpan.FromSeconds(10));
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
 
                 // the manifest told the agent what the site is made of
                 Assert.That(agent.Instruments.Select(i => i.Id), Is.EquivalentTo(new[] { mount, mount2 }));
@@ -163,7 +228,7 @@ public class AgentIntegrationTests {
                 Assert.That(state["latest"]![Channels.Channel(taskId, Channels.TaskFramesDone)]!.GetValue<double>(), Is.EqualTo(3));
                 Assert.That(agent.Camera.Exposures.Select(e => e.Filter), Is.EqualTo(new[] { "Ha", "Ha", "L" }));
                 Assert.That(agent.Camera.Exposures.All(e => e.TargetName == "Polaris" && e.TaskId == taskId), Is.True);
-                Assert.That(agent.Wheel.Changes, Is.EqualTo(new[] { "Ha", "L" }), "the wheel moves only when the filter changes");
+                Assert.That(agent.Wheel.Changes, Is.Empty, "this instrument has no wheel part, so the agent's wheel is bound to nothing: it is reported and not driven");
                 Assert.That(agent.Mount.Calls, Does.Contain("unpark").And.Contain("slew 37.95 89.26"));
                 Assert.That(state["events"]!.AsArray().Select(e => e!["message"]!.GetValue<string>()), Does.Contain("roof open"));
 
@@ -300,6 +365,7 @@ public class AgentIntegrationTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 Assert.That(agent.Capabilities, Does.Contain(ObservatoryAgent.TelemetryOnlyCapability));
 
                 // state still flows
@@ -329,8 +395,9 @@ public class AgentIntegrationTests {
                 // the switch is live: turning it off makes the next command go through
                 options.TelemetryOnly = false;
                 await agent.Mount.UnparkAsync(default);
-                await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "park" });
-                await WaitForState(siteId, s => s["latest"]![Channels.Channel(mount, Channels.MountMode)]?.GetValue<string>() == Channels.MountModeParked, TimeSpan.FromSeconds(5));
+                var parkCmd = await ServerFixture.PostAsync($"/api/sites/{siteId}/commands", new { kind = "park" });
+                var parkedNow = await WaitForCommand(siteId, parkCmd["command_id"]!.GetValue<string>(), TimeSpan.FromSeconds(10));
+                Assert.That(parkedNow["status"]!.GetValue<string>(), Is.EqualTo("done"), parkedNow.ToJsonString());
                 Assert.That(agent.Mount.Calls, Does.Contain("park"));
             } finally {
                 agent.Stop();
@@ -369,6 +436,7 @@ public class AgentIntegrationTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 var now = agent.Now();
                 var target = new { name = "Polaris", ra_deg = 37.95, dec_deg = 89.26 };
 

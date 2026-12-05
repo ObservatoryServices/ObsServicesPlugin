@@ -221,11 +221,10 @@
                 <TextBlock Grid.Row="3" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Agent token" />
                 <TextBox Grid.Row="3" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding AgentToken, UpdateSourceTrigger=LostFocus}" ToolTip="Minted in the site's Agent tokens window (tca_…)" />
 
-                <TextBlock Grid.Row="4" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Instrument (optional)" />
-                <TextBox Grid.Row="4" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding Instrument, UpdateSourceTrigger=LostFocus}" ToolTip="Which of the site's instruments this N.I.N.A. drives; empty for the first" />
+                <TextBlock Grid.Row="4" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Top" Text="Hardware" />
+                <TextBlock Grid.Row="4" Grid.Column="1" Margin="0,4" TextWrapping="Wrap" Text="{Binding HardwareStatus, Mode=OneWay}" ToolTip="Every device chosen in N.I.N.A.'s equipment tab is reported to the service, and the part of the site it is bound to is shown here" />
 
-                <TextBlock Grid.Row="5" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Sequencer (optional)" />
-                <TextBox Grid.Row="5" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding Sequencer, UpdateSourceTrigger=LostFocus}" ToolTip="Which of the site's sequencer components this N.I.N.A. publishes itself to; empty for the first. Add a `sequencer` to the site's assembly to see N.I.N.A.'s state and run programs." />
+                <TextBlock Grid.Row="5" Grid.Column="1" Margin="0,0,0,4" TextWrapping="Wrap" Opacity="0.7" Text="Which device is which part of the site is decided on the service: open the site's Hardware window there and bind each part to one of these. A device bound to nothing is reported and not driven." />
 
                 <TextBlock Grid.Row="6" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="State interval (s)" />
                 <TextBox Grid.Row="6" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="80" HorizontalAlignment="Left" Text="{Binding StateIntervalSeconds, UpdateSourceTrigger=LostFocus}" ToolTip="How often mount, camera, filter, focuser and roof or dome state is published" />

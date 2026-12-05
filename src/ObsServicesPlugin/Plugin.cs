@@ -47,17 +47,18 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     private string lastMessage = string.Empty;
 
     [ImportingConstructor]
-    public Plugin(IProfileService profiles, ITelescopeMediator telescope, ICameraMediator camera, IImagingMediator imaging, IImageSaveMediator imageSave, IFilterWheelMediator filterWheel, IDomeMediator dome, IFocuserMediator focuser, ISequenceMediator sequence)
-        : this(profiles, Compose(profiles, telescope, camera, imaging, imageSave, filterWheel, dome, focuser, sequence), imageSave, sequence) {
+    public Plugin(IProfileService profiles, ITelescopeMediator telescope, ICameraMediator camera, IImagingMediator imaging, IImageSaveMediator imageSave, IFilterWheelMediator filterWheel, IDomeMediator dome, IFocuserMediator focuser, ISequenceMediator sequence, ISwitchMediator switches)
+        : this(profiles, Compose(profiles, telescope, camera, imaging, imageSave, filterWheel, dome, focuser, sequence, switches), imageSave, sequence) {
     }
 
-    private static DeviceSet Compose(IProfileService profiles, ITelescopeMediator telescope, ICameraMediator camera, IImagingMediator imaging, IImageSaveMediator imageSave, IFilterWheelMediator filterWheel, IDomeMediator dome, IFocuserMediator focuser, ISequenceMediator sequence) =>
+    private static DeviceSet Compose(IProfileService profiles, ITelescopeMediator telescope, ICameraMediator camera, IImagingMediator imaging, IImageSaveMediator imageSave, IFilterWheelMediator filterWheel, IDomeMediator dome, IFocuserMediator focuser, ISequenceMediator sequence, ISwitchMediator switches) =>
         new() {
-            Mount = new NinaMount(telescope),
+            Mount = new NinaMount(telescope, profiles),
             Camera = new NinaCamera(camera, imaging, imageSave, profiles),
             FilterWheel = new NinaFilterWheel(filterWheel, profiles),
-            Roof = new NinaRoof(dome),
-            Focuser = new NinaFocuser(focuser),
+            Roof = new NinaRoof(dome, profiles),
+            Focuser = new NinaFocuser(focuser, profiles),
+            Power = new NinaSwitch(switches, profiles),
             Sequencer = new NinaSequencerHost(sequence, imageSave, profiles),
         };
 
@@ -144,9 +145,31 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         set { Settings.AgentToken = value; Raise(); }
     }
 
-    public string Instrument {
-        get => Settings.Instrument;
-        set { Settings.Instrument = value; Raise(); }
+    /// <summary>
+    /// What N.I.N.A. reaches and which part of the site each is bound to, for the options page. The binding is made on
+    /// the service (the site's Hardware window), never here: this only shows it.
+    /// </summary>
+    public string HardwareStatus {
+        get {
+            NinaSiteAgent? a;
+
+            lock (gate) {
+                a = agent;
+            }
+
+            if (a == null || !IsConnected) {
+                return "Connect to see what N.I.N.A. reaches and what each device is bound to.";
+            }
+
+            try {
+                var rows = a.BindingReport();
+                return rows.Count == 0
+                    ? "No device is chosen in N.I.N.A.'s equipment tab."
+                    : string.Join("\n", rows.Select(r => $"{r.Role.Replace('_', ' ')}: {r.Label}{(r.Present ? string.Empty : " (not connected)")} → {r.Part ?? "bound to nothing"}"));
+            } catch (Exception e) {
+                return $"Could not be read: {e.Message}";
+            }
+        }
     }
 
     public bool AutoConnect {
@@ -208,11 +231,6 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
 
             Raise();
         }
-    }
-
-    public string Sequencer {
-        get => Settings.Sequencer;
-        set { Settings.Sequencer = value; Raise(); }
     }
 
     /// <summary>Takes effect immediately, also on a running agent: switching back to the agent starts whatever waits.</summary>
@@ -615,8 +633,6 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
             }
 
             var options = new ObservatoryAgentOptions {
-                InstrumentKey = string.IsNullOrWhiteSpace(Settings.Instrument) ? null : Settings.Instrument,
-                SequencerKey = string.IsNullOrWhiteSpace(Settings.Sequencer) ? null : Settings.Sequencer,
                 SlewToleranceArcmin = Settings.SameTargetArcmin,
                 TelemetryOnly = Settings.TelemetryOnly,
                 OpenEnclosureForTasks = Settings.OpenRoofForTasks,
@@ -670,6 +686,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
             };
             runCts = new CancellationTokenSource();
             agentOptions = options;
+            a.BindingChanged += () => Raise(nameof(HardwareStatus));
             agent = a;
             runner = Task.Run(() => RunAgentAsync(a, runCts.Token));
         }
@@ -769,7 +786,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         Settings = new Settings(profiles, Guid.Parse(Identifier));
         Raise(nameof(Settings));
 
-        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(Instrument), nameof(Sequencer), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(OpenRoofForTasks), nameof(StateIntervalSeconds), nameof(SameTargetArcmin), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect), nameof(ShipLogs), nameof(ShipNinaLog), nameof(LogLevelSent), nameof(LogDirectory), nameof(LogStatus) }) {
+        foreach (var name in new[] { nameof(ServiceUrl), nameof(SiteId), nameof(AgentToken), nameof(HardwareStatus), nameof(AllowWholeSequences), nameof(TasksRunBySequence), nameof(RunnerDescription), nameof(AutoConnect), nameof(TelemetryOnly), nameof(ModeDescription), nameof(OpenRoofForTasks), nameof(StateIntervalSeconds), nameof(SameTargetArcmin), nameof(ShareFrames), nameof(ShareCalibrationFrames), nameof(ShareSnapshots), nameof(SpoolDirectory), nameof(SpoolCapGb), nameof(DeleteOnRelease), nameof(UploadRateMbps), nameof(UploadRateAuto), nameof(SpoolStatus), nameof(UpdateRepositoryUrl), nameof(UpdateBranch), nameof(UpdateSourceDirectory), nameof(UpdateSourceDescription), nameof(CheckUpdatesOnConnect), nameof(ShipLogs), nameof(ShipNinaLog), nameof(LogLevelSent), nameof(LogDirectory), nameof(LogStatus) }) {
             Raise(name);
         }
 

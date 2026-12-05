@@ -30,6 +30,7 @@ public class ExternalRunnerTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 var target = new { name = "Polaris", ra_deg = 37.95, dec_deg = 89.26 };
 
                 async Task<string> Post(string name, object? constraints = null) {

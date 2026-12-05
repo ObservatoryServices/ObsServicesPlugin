@@ -640,3 +640,35 @@ and takes the sets in `SetCameraAsync` beside any task (sets never went through 
   `AgentJoinsSiteRunsTasksAndAnswersCommands` (done, unsupported, superseded, safe). 82 pass. Plugin side:
   `NinaCameraTests` (`CoolerState`), which runs on Windows only.
 
+
+## Hardware on the service: endpoints, bindings, power switches (protocol v11 and v12, 2026-12-05)
+
+The service now owns which part is which device. Decided with the user:
+
+1. **The plugin's own mapping is dropped**, with no fallback for an older server: the *Instrument* and *Sequencer*
+   settings, "first instrument" and "first enclosure" are gone. A part is driven only when the manifest binds it to
+   one of this agent's endpoints.
+2. **`cycle` is allowed on a critical outlet**; only `off` is refused, as the protocol requires. Access and
+   permissions are the site's concern.
+3. **No web-power-switch driver in the plugin.** Power goes through N.I.N.A.'s switch hub only.
+
+- Protocol: `ProtocolJson.Version = 12`; `Endpoint`, `Identity`, `BindingInfo`, `PowerInfo`, `OutletInfo`,
+  `Manifest.Bindings`/`Power`, `Welcome.Agent`, `Up` `endpoints`, `Down` `identify`; capability `endpoints`.
+- `SiteBinding.FromManifest(manifest, agent, keysByRole)`: the parts bound to this agent's endpoints, nothing else.
+- `SiteAgent`: endpoints sent raw right after hello, ahead of the backlog (state keyed by an endpoint cannot be
+  placed before the service has the list); `IsMine` leaves a task for another agent unanswered.
+- `ObservatoryAgent`: one endpoint per device, key `{role}:{device id}`; state under endpoint keys; declarations for
+  bound parts only; commands `unsupported` when nothing of that kind is bound; `SiteNamedWheel` translates between
+  the site's slot names and the driver's; identify (wheel a slot on and back, focuser 50 steps and back);
+  `SetPowerAsync` (on/off settle, critical off rejected, cycle accepted then done; `CycleOff` 5 s). Outlets are
+  declared with `on`, `off`, `cycle`: the service checks a set against the declared values.
+- Plugin: `NinaEndpoint` (driver identity; network identity for Alpaca; absent when chosen and not connected),
+  `NinaSwitch` (on/off writable switches of the hub), every `Nina*` device exposes `Endpoint`; options show a
+  read-only **Hardware** line.
+- Tests: `HardwareTests` against the server (`ThePartsOfASiteAreBoundToWhatTheAgentReaches`: undriven and
+  `unbound` before binding, site slot names in state, task and set, identify, outlet off and cycle, a changed
+  driver reads `missing`; `TwoAgentsServeOneSite`: sets and tasks to the right agent, commands to both), unit tests
+  in `ObservatoryAgentTests`, `ProtocolTests`; plugin side `NinaEndpointTests` (Windows only).
+- Later: endpoints for rotator, weather, safety and guider (the service cannot bind the last three yet).
+- Untested on real hardware: N.I.N.A.'s device ids across driver kinds, the switch hub's ordering of writable
+  switches, and identify on a real wheel and focuser.

@@ -26,52 +26,70 @@ public class SiteBindingTests {
         Enclosures = { new EnclosureInfo { Entity = "shed", Opening = { new OpeningInfo { Joint = "roof", Closed = 0, Open = 4600 } } } },
     };
 
+    private static readonly Dictionary<string, string> Keys = new() {
+        [Endpoint.Mount] = "mount:m", [Endpoint.Camera] = "camera:c", [Endpoint.FilterWheel] = "filter_wheel:w", [Endpoint.Focuser] = "focuser:f", [Endpoint.Enclosure] = "enclosure:r",
+    };
+
+    private static Manifest Bound(Manifest site, string agent, params (string Entity, string Endpoint)[] bindings) {
+        site.Bindings.AddRange(bindings.Select(b => new BindingInfo { Entity = b.Entity, Agent = agent, Endpoint = b.Endpoint }));
+        return site;
+    }
+
+    /// <summary>v12: nothing is found by looking; a part is this agent's when the site has bound it to one of its endpoints.</summary>
     [Test]
-    public void BindsTheFirstInstrumentByDefault() {
-        var b = SiteBinding.FromManifest(TwoInstrumentSite());
+    public void NothingIsBoundUntilTheSiteSaysSo() {
+        var b = SiteBinding.FromManifest(TwoInstrumentSite(), "me", Keys);
+        Assert.That(b.BoundEntities, Is.Empty, "the first instrument is no longer taken by default");
+        Assert.That((b.MountKey, b.CameraKey, b.PowerKey), Is.EqualTo(("mount:m", "camera:c", (string?)null)), "what it reports under is known all the same");
+        Assert.That(b.InstrumentId, Is.Null);
+    }
+
+    [Test]
+    public void BindsWhatTheSiteBoundToThisAgentsEndpoints() {
+        var site = Bound(TwoInstrumentSite(), "me", ("m1", "mount:m"), ("cam1", "camera:c"), ("fw1", "filter_wheel:w"), ("foc1", "focuser:f"), ("shed", "enclosure:r"));
+        site.Bindings[2].Slots = new() { "Lum", "Red" };
+        var b = SiteBinding.FromManifest(site, "me", Keys);
 
         Assert.That(b.InstrumentId, Is.EqualTo("m1"));
         Assert.That(b.MountEntity, Is.EqualTo("m1"));
         Assert.That(b.IsAltAz, Is.False);
         Assert.That((b.HaJoint, b.DecJoint), Is.EqualTo(("ra", "dec")));
-        Assert.That(b.CameraEntity, Is.EqualTo("cam1"));
-        Assert.That(b.FilterWheelEntity, Is.EqualTo("fw1"), "the wheel is found under the mount by its filter property");
-        Assert.That(b.FocuserEntity, Is.EqualTo("foc1"), "the focuser by its focus joint");
-        Assert.That(b.RoofEntity, Is.EqualTo("shed"));
+        Assert.That((b.CameraEntity, b.FilterWheelEntity, b.FocuserEntity, b.RoofEntity), Is.EqualTo(("cam1", "fw1", "foc1", "shed")));
+        Assert.That(b.FilterSlots, Is.EqualTo(new[] { "Lum", "Red" }), "what the site calls the wheel's slots, by position");
         Assert.That(b.RoofAzimuthProperty, Is.Null, "a roof does not turn");
     }
 
-    /// <summary>v10: the enclosure is bound by role from the manifest, a dome with its bearing; an older server's roof is found by its joint.</summary>
     [Test]
-    public void BindsTheEnclosureByRoleOrByItsRoofJoint() {
+    public void AnotherAgentsBindingsAndAnotherKeyAreNotThisAgents() {
+        var site = Bound(TwoInstrumentSite(), "other", ("m1", "mount:m"));
+        Bound(site, "me", ("cam1", "camera:old-driver"));
+        var b = SiteBinding.FromManifest(site, "me", Keys);
+        Assert.That(b.BoundEntities, Is.Empty, "a part bound to another agent, or to a device this agent no longer reaches under that key");
+    }
+
+    /// <summary>The mount's joints and a dome's bearing are read off the part it is bound to.</summary>
+    [Test]
+    public void AnAltAzMountAndADomeTakeTheirPropertiesFromTheirParts() {
         var site = TwoInstrumentSite();
         site.Entities.Add(new Entity { Id = "dome", Kind = EntityKind.Component, Instance = "dome", Properties = { new PropertyInfo { Name = "azimuth", Joint = "azimuth" }, new PropertyInfo { Name = "shutter", Joint = "shutter" } } });
-        site.Enclosures.Insert(0, new EnclosureInfo { Entity = "dome", Opening = { new OpeningInfo { Joint = "shutter", Closed = 0, Open = 82.5 } }, Azimuth = "azimuth" });
-        var b = SiteBinding.FromManifest(site);
-        Assert.That((b.RoofEntity, b.RoofAzimuthProperty), Is.EqualTo(("dome", "azimuth")), "the first enclosure, with the property that is its bearing");
-
-        site.Enclosures.Clear();
-        b = SiteBinding.FromManifest(site);
-        Assert.That((b.RoofEntity, b.RoofAzimuthProperty), Is.EqualTo(("shed", (string?)null)), "no enclosures listed (an older server): the roof joint finds the shed, and a dome is nobody's");
+        site.Enclosures.Add(new EnclosureInfo { Entity = "dome", Opening = { new OpeningInfo { Joint = "shutter", Closed = 0, Open = 82.5 } }, Azimuth = "azimuth" });
+        var b = SiteBinding.FromManifest(Bound(site, "me", ("m2", "mount:m"), ("dome", "enclosure:r")), "me", Keys);
+        Assert.That(b.InstrumentId, Is.EqualTo("m2"));
+        Assert.That(b.IsAltAz, Is.True);
+        Assert.That((b.HaJoint, b.DecJoint), Is.EqualTo(("azimuth", "elevation")));
+        Assert.That(b.CameraEntity, Is.Null);
+        Assert.That((b.RoofEntity, b.RoofAzimuthProperty), Is.EqualTo(("dome", "azimuth")), "the enclosure it was bound to, with the property that is its bearing");
     }
 
+    /// <summary>v11: a bound switch carries its outlets as the site has them wired.</summary>
     [Test]
-    public void BindsAnAltAzInstrumentByNameOrInstance() {
-        foreach (var key in new[] { "m2", "altaz" }) {
-            var b = SiteBinding.FromManifest(TwoInstrumentSite(), key);
-            Assert.That(b.InstrumentId, Is.EqualTo("m2"), key);
-            Assert.That(b.IsAltAz, Is.True);
-            Assert.That((b.HaJoint, b.DecJoint), Is.EqualTo(("azimuth", "elevation")));
-            Assert.That(b.CameraEntity, Is.Null);
-            Assert.That(b.RoofEntity, Is.EqualTo("shed"), "the roof is shared");
-        }
-    }
-
-    [Test]
-    public void UnknownInstrumentBindsOnlyTheRoof() {
-        var b = SiteBinding.FromManifest(TwoInstrumentSite(), "nope");
-        Assert.That(b.MountEntity, Is.Null);
-        Assert.That(b.RoofEntity, Is.EqualTo("shed"));
+    public void ABoundSwitchCarriesItsOutlets() {
+        var site = TwoInstrumentSite();
+        site.Entities.Add(new Entity { Id = "sw", Kind = EntityKind.Component, Instance = "switch" });
+        site.Power.Add(new PowerInfo { Entity = "sw", Outlets = { new OutletInfo { Outlet = 1, Property = "outlet_1", Name = "camera", Feeds = { "cam1" } }, new OutletInfo { Outlet = 2, Property = "outlet_2", Critical = true } } });
+        var keys = new Dictionary<string, string>(Keys) { [Endpoint.PowerSwitch] = "power_switch:s" };
+        var b = SiteBinding.FromManifest(Bound(site, "me", ("sw", "power_switch:s")), "me", keys);
+        Assert.That((b.PowerEntity, b.Outlets.Count, b.Outlets[1].Critical), Is.EqualTo(("sw", 2, true)));
     }
 }
 
@@ -85,9 +103,65 @@ public class ObservatoryAgentStateTests {
 
         public Task<CommandReply> Command(string kind, string id = "c1") => (Task<CommandReply>)typeof(ObservatoryAgent).GetMethod("OnCommandAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { new Command { Id = id, Kind = kind }, CancellationToken.None })!;
 
-        public Task Bind(Manifest m) => (Task)typeof(ObservatoryAgent).GetMethod("OnManifestAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { m, CancellationToken.None })!;
+        /// <summary>
+        /// Bind as a person would in the site's Hardware window, then hand the agent the manifest: each of this agent's
+        /// endpoints to the first part of its kind (the first instrument's mount and camera, the first wheel, focuser,
+        /// enclosure, switch and sequencer), unless <paramref name="m"/> says its own bindings.
+        /// </summary>
+        public Task Bind(Manifest m) {
+            if (m.Bindings.Count == 0) {
+                var first = m.Instruments.FirstOrDefault();
+                string? Part(string role) => role switch {
+                    Endpoint.Mount => first?.Mount,
+                    Endpoint.Camera => first?.Camera,
+                    Endpoint.FilterWheel => m.Entities.FirstOrDefault(e => e.Property(Channels.Filter) != null)?.Id,
+                    Endpoint.Focuser => m.Entities.FirstOrDefault(e => e.Property(Channels.Focus) != null)?.Id,
+                    Endpoint.Enclosure => m.Enclosures.FirstOrDefault()?.Entity,
+                    Endpoint.PowerSwitch => m.Power.FirstOrDefault()?.Entity,
+                    Endpoint.Sequencer => m.Entities.FirstOrDefault(e => e.Component == Channels.SequencerComponent)?.Id,
+                    _ => null,
+                };
 
-        public Task<StateMsg?> Sample() => (Task<StateMsg?>)typeof(ObservatoryAgent).GetMethod("StateAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { CancellationToken.None })!;
+                foreach (var e in Endpoints()) {
+                    if (Part(e.Role) is { } part) {
+                        m.Bindings.Add(new BindingInfo { Entity = part, Agent = AgentKey, Endpoint = e.Key });
+                    }
+                }
+            }
+
+            manifest = m;
+            return (Task)typeof(ObservatoryAgent).GetMethod("OnManifestAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { m, CancellationToken.None })!;
+        }
+
+        private Manifest manifest = new();
+
+        /// <summary>A state sample as the service keeps it: what is said under an endpoint's key is put on the part it is bound to.</summary>
+        public async Task<StateMsg?> Sample() {
+            var raw = await Raw();
+
+            if (raw == null) {
+                return null;
+            }
+
+            var m = new StateMsg(raw.T);
+
+            foreach (var (name, props) in raw.State) {
+                var entity = manifest.BoundTo(AgentKey, name)?.Entity ?? name;
+
+                foreach (var (p, v) in props) {
+                    m.Set(entity, p, v);
+                }
+            }
+
+            return m;
+        }
+
+        /// <summary>A state sample as the agent sends it: under its endpoints' keys.</summary>
+        public Task<StateMsg?> Raw() => (Task<StateMsg?>)typeof(ObservatoryAgent).GetMethod("StateAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { CancellationToken.None })!;
+
+        public Task Identify(string endpoint) => (Task)typeof(ObservatoryAgent).GetMethod("OnIdentifyAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { endpoint, CancellationToken.None })!;
+
+        public bool Mine(ObservationTask task) => (bool)typeof(ObservatoryAgent).GetMethod("IsMine", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, new object[] { task })!;
 
         public List<Entity> Declared() => ((IEnumerable<Entity>)typeof(ObservatoryAgent).GetMethod("DeclaredEntities", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(this, Array.Empty<object>())!).ToList();
     }
@@ -189,6 +263,171 @@ public class ObservatoryAgentStateTests {
         Instruments = { new InstrumentInfo { Id = "m", Mount = "m", Camera = "cam" } },
         Enclosures = { new EnclosureInfo { Entity = "shed", Opening = { new OpeningInfo { Joint = "roof", Closed = 0, Open = 2400 } } } },
     };
+
+    private static Manifest FullSite() => new() {
+        Entities = {
+            new Entity { Id = "shed", Kind = EntityKind.Component, Name = "Shed", Instance = "shed", Properties = { new PropertyInfo { Name = "roof", Joint = "roof" } } },
+            new Entity { Id = "m", Kind = EntityKind.Component, Name = "Mount", Instance = "mount", Properties = { new PropertyInfo { Name = "ra", Joint = "ra" }, new PropertyInfo { Name = "dec", Joint = "dec" } } },
+            new Entity { Id = "fw", Kind = EntityKind.Component, Name = "Wheel", Instance = "fw", Parent = "m", Properties = { PropertyInfo.Text("filter") } },
+            new Entity { Id = "foc", Kind = EntityKind.Component, Name = "Focuser", Instance = "foc", Parent = "m", Properties = { new PropertyInfo { Name = "focus", Joint = "focus" } } },
+            new Entity { Id = "cam", Kind = EntityKind.Component, Name = "Camera", Instance = "cam", Parent = "m" },
+            new Entity { Id = "sw", Kind = EntityKind.Component, Name = "Switch", Instance = "switch" },
+        },
+        Instruments = { new InstrumentInfo { Id = "m", Mount = "m", Camera = "cam" } },
+        Enclosures = { new EnclosureInfo { Entity = "shed", Opening = { new OpeningInfo { Joint = "roof", Closed = 0, Open = 2400 } } } },
+        Power = { new PowerInfo { Entity = "sw", Outlets = { new OutletInfo { Outlet = 1, Property = "outlet_1", Name = "camera", Feeds = { "cam" } }, new OutletInfo { Outlet = 2, Property = "outlet_2", Name = "site computer", Critical = true }, new OutletInfo { Outlet = 3, Property = "outlet_3" }, new OutletInfo { Outlet = 4, Property = "outlet_4" } } } },
+    };
+
+    /// <summary>v12: the agent lists every device it reaches, as it found it, and what it reaches decides nothing.</summary>
+    [Test]
+    public async Task EveryDeviceIsListedAsAnEndpoint() {
+        var clock = new FakeClock();
+        var camera = new FakeCamera(clock) { Width = 96, Height = 64, Serial = "cam-0042" };
+        var wheel = new FakeFilterWheel(clock, "Filter 1", "Filter 2", "Filter 3");
+        var power = new FakePowerSwitch(clock, 3);
+        var agent = new Probe(new DeviceSet { Mount = new FakeMount(clock, 37.8, -122.3), Camera = camera, FilterWheel = wheel, Focuser = new FakeFocuser { EndpointId = null }, Roof = new FakeRoof(clock), Power = power });
+        await agent.Bind(FullSite());
+
+        var list = agent.Endpoints();
+        Assert.That(list.Select(e => (e.Role, e.Key)), Is.EqualTo(new[] { ("mount", "mount:fake.mount"), ("camera", "camera:fake.camera"), ("filter_wheel", "filter_wheel:fake.wheel"), ("enclosure", "enclosure:fake.roof"), ("power_switch", "power_switch:fake.switch") }), "a kind with no device chosen is not listed");
+        var cam = list.Single(e => e.Role == "camera");
+        Assert.That(cam.Identity, Is.EqualTo(new[] { new Identity(IdentityBy.Driver, "fake.camera"), new Identity(IdentityBy.Serial, "cam-0042") }));
+        Assert.That((cam.Label, cam.Present, cam.Facts["sensor_w"].AsDouble(), cam.Facts["sensor_h"].AsDouble()), Is.EqualTo(("Fake camera", true, (double?)96, (double?)64)), "the sensor's size is what a camera is matched to a part by");
+        Assert.That(list.Single(e => e.Role == "filter_wheel").Slots, Is.EqualTo(new[] { "Filter 1", "Filter 2", "Filter 3" }), "the driver's names for the slots");
+        var sw = list.Single(e => e.Role == "power_switch");
+        Assert.That((sw.Slots, sw.Facts["outlets"].AsDouble()), Is.EqualTo((new List<string> { "Relay 1", "Relay 2", "Relay 3" }, (double?)3)));
+        Assert.That(sw.Identity, Has.Some.EqualTo(new Identity(IdentityBy.Network, "10.0.0.9:80")));
+
+        // a camera that is chosen and not connected is still listed, absent, with nothing read off it
+        camera.Connected = false;
+        cam = agent.Endpoints().Single(e => e.Role == "camera");
+        Assert.That((cam.Key, cam.Present, cam.Facts.ContainsKey("sensor_w")), Is.EqualTo(("camera:fake.camera", false, false)));
+
+        // another driver is another endpoint: the camera part's binding no longer names anything this agent reaches
+        camera.Connected = true;
+        Assert.That(agent.Binding.CameraEntity, Is.EqualTo("cam"));
+        camera.EndpointId = "other.camera";
+        await agent.Raw();
+        Assert.That((agent.Binding.CameraKey, agent.Binding.CameraEntity), Is.EqualTo(("camera:other.camera", (string?)null)), "it is not taken for the camera that was bound");
+        Assert.That(agent.BindingReport().Single(r => r.Role == "camera").Part, Is.Null);
+        Assert.That(agent.BindingReport().Single(r => r.Role == "mount").Part, Is.EqualTo("Mount"));
+    }
+
+    /// <summary>A device bound to nothing is reported under its endpoint's key and is not driven: no set, no task, no command.</summary>
+    [Test]
+    public async Task ADeviceBoundToNothingIsReportedAndNotDriven() {
+        var clock = new FakeClock();
+        var mount = new FakeMount(clock, 37.8, -122.3);
+        var wheel = new FakeFilterWheel(clock, "L", "R");
+        var roof = new FakeRoof(clock);
+        var agent = new Probe(new DeviceSet { Mount = mount, Camera = new FakeCamera(clock), FilterWheel = wheel, Roof = roof, Focuser = new FakeFocuser { Position = 10 } });
+        var site = FullSite();
+        site.Bindings.Add(new BindingInfo { Entity = "m", Agent = "another agent", Endpoint = "mount:lx200" });
+        await agent.Bind(site);
+        Assert.That(agent.Binding.BoundEntities, Is.Empty);
+
+        var raw = (await agent.Raw())!;
+        Assert.That(raw.State.Keys.Where(k => k.Contains(':')), Is.EquivalentTo(new[] { "mount:fake.mount", "camera:fake.camera", "filter_wheel:fake.wheel", "focuser:fake.focuser", "enclosure:fake.roof" }), "under the endpoints' keys, for whoever binds them to see");
+        Assert.That(raw.State["mount:fake.mount"]["mode"].AsText(), Is.EqualTo("parked"));
+        Assert.That(raw.State["mount:fake.mount"].ContainsKey("ra"), Is.False, "the axes go under the joints of a part, and it is no part yet");
+        Assert.That(raw.State["filter_wheel:fake.wheel"]["filter"].AsText(), Is.EqualTo("L"));
+        Assert.That(agent.Declared().Where(e => e.Kind == EntityKind.Component), Is.Empty, "nothing is declared of parts it does not drive");
+
+        Assert.That((await agent.Set("m", new() { [Channels.MountMode] = "tracking" })).Status, Is.EqualTo(SetStatus.Unbound));
+        Assert.That((await agent.Set("shed", new() { [Channels.RoofState] = "open" })).Status, Is.EqualTo(SetStatus.Unbound));
+        Assert.That(async () => await agent.Command(CommandKinds.Park), Throws.TypeOf<NotSupportedException>(), "a command goes to every agent of the site: this one has no part in it");
+        Assert.That(async () => await agent.Command(CommandKinds.OpenRoof), Throws.TypeOf<NotSupportedException>());
+        Assert.That(async () => await agent.Command(CommandKinds.Safe), Throws.TypeOf<NotSupportedException>());
+        Assert.That(agent.Mine(new ObservationTask { Id = "t", Instrument = "m" }), Is.False, "a task for an instrument it does not drive is left to whoever does");
+        Assert.That((mount.Calls, roof.Calls, wheel.Changes), Is.EqualTo((new List<string>(), new List<string>(), new List<string>())));
+    }
+
+    /// <summary>The site names a bound wheel's slots by position, and the agent says those names in everything.</summary>
+    [Test]
+    public async Task ABoundWheelSpeaksTheSitesNamesForItsSlots() {
+        var clock = new FakeClock();
+        var wheel = new FakeFilterWheel(clock, "Filter 1", "Filter 2", "Filter 3");
+        var agent = new Probe(new DeviceSet { Mount = new FakeMount(clock, 37.8, -122.3), Camera = new FakeCamera(clock), FilterWheel = wheel });
+        var site = FullSite();
+        site.Bindings.Add(new BindingInfo { Entity = "m", Agent = "", Endpoint = "mount:fake.mount" });
+        site.Bindings.Add(new BindingInfo { Entity = "fw", Agent = "", Endpoint = "filter_wheel:fake.wheel", Slots = { "L", "Ha" } });
+        await agent.Bind(site);
+
+        Assert.That(agent.Endpoints().Single(e => e.Role == "filter_wheel").Slots[0], Is.EqualTo("Filter 1"), "the endpoint keeps the driver's names");
+        Assert.That(agent.Declared().Single(e => e.Id == "fw").Property("filter")!.Values, Is.EqualTo(new[] { "L", "Ha", "Filter 3" }), "a slot the site has not named keeps the driver's");
+        Assert.That((await agent.Sample())!.State["fw"]["filter"].AsText(), Is.EqualTo("L"));
+
+        var set = await agent.Set("fw", new() { [Channels.Filter] = "Ha" });
+        Assert.That((set.Status, set.Observed!["filter"].AsText(), wheel.CurrentFilter), Is.EqualTo((SetStatus.Done, "Ha", "Filter 2")), "the driver is asked by its own name");
+        Assert.That((await agent.Sample())!.State["fw"]["filter"].AsText(), Is.EqualTo("Ha"));
+        Assert.That((await agent.Set("fw", new() { [Channels.Filter] = "Filter 2" })).Status, Is.EqualTo(SetStatus.Rejected), "the driver's name for a slot the site has named is no name of the part's");
+        Assert.That((agent.DriverFilter("Ha"), agent.DriverFilter("Filter 3"), agent.SiteFilter("Filter 1")), Is.EqualTo(("Filter 2", "Filter 3", "L")), "what a host that switches filters itself asks its wheel for");
+
+        // a frame the host names by the driver's filter is announced by the site's
+        var info = agent.Complete(new ObsServices.Core.Imaging.FrameInfo { Filter = "Filter 2" });
+        Assert.That((info.Filter, info.Filters["fw"], info.Camera), Is.EqualTo(("Ha", "Ha", agent.CameraEntity)));
+    }
+
+    /// <summary>Showing which thing an endpoint is: a wheel a slot on and back, a focuser a few steps and back; nothing else moves.</summary>
+    [Test]
+    public async Task IdentifyMovesAWheelOrAFocuserThereAndBack() {
+        var clock = new FakeClock();
+        var wheel = new FakeFilterWheel(clock, "L", "R", "G");
+        var focuser = new FakeFocuser { Position = 1000 };
+        var mount = new FakeMount(clock, 37.8, -122.3);
+        var options = new ObservatoryAgentOptions();
+        var agent = new Probe(new DeviceSet { Mount = mount, FilterWheel = wheel, Focuser = focuser }, options);
+        await agent.Bind(FullSite());
+
+        await agent.Identify("filter_wheel:fake.wheel");
+        Assert.That((wheel.Changes, wheel.CurrentFilter), Is.EqualTo((new List<string> { "R", "L" }, "L")));
+        await agent.Identify("focuser:fake.focuser");
+        Assert.That(focuser.Position, Is.EqualTo(1000), "and back");
+        Assert.That(async () => await agent.Identify("mount:fake.mount"), Throws.TypeOf<NotSupportedException>(), "a mount is not moved to show which it is");
+        Assert.That(async () => await agent.Identify("camera:nope"), Throws.TypeOf<NotSupportedException>().With.Message.Contains("no such thing"));
+        Assert.That(mount.Calls, Is.Empty);
+        options.TelemetryOnly = true;
+        Assert.That(async () => await agent.Identify("filter_wheel:fake.wheel"), Throws.InvalidOperationException.With.Message.Contains("telemetry-only"));
+    }
+
+    /// <summary>v11: a power switch's outlets are reported on or off and set on, off or cycle; a critical one is never switched off.</summary>
+    [Test]
+    public async Task APowerSwitchReportsItsOutletsAndTakesOnOffAndCycle() {
+        var clock = new FakeClock { TimeScale = 0.01 };
+        var power = new FakePowerSwitch(clock, 3);
+        var options = new ObservatoryAgentOptions { CycleOff = TimeSpan.FromMilliseconds(150) };
+        var agent = new Probe(new DeviceSet { Mount = new FakeMount(clock, 37.8, -122.3), Power = power }, options);
+        await agent.Bind(FullSite());
+        Assert.That(agent.Binding.PowerEntity, Is.EqualTo("sw"));
+
+        var declared = agent.Declared().Single(e => e.Id == "sw");
+        Assert.That(declared.Properties.Select(p => (p.Name, p.Writable)), Is.EqualTo(new[] { ("outlet_1", (bool?)true), ("outlet_2", (bool?)true), ("outlet_3", (bool?)true), ("outlet_4", (bool?)false) }), "the part has four outlets and this switch three");
+        var s = (await agent.Sample())!;
+        Assert.That((s.State["sw"]["outlet_1"].AsText(), s.State["sw"]["outlet_3"].AsText(), s.State["sw"].ContainsKey("outlet_4")), Is.EqualTo(("on", "on", false)));
+
+        var off = await agent.Set("sw", new() { ["outlet_1"] = "off" });
+        Assert.That((off.Status, off.Observed!["outlet_1"].AsText(), power.Outlets[0].On), Is.EqualTo((SetStatus.Done, "off", false)));
+        Assert.That(off.Message, Is.EqualTo("camera off"), "by the name the site gave the outlet");
+        Assert.That((await agent.Sample())!.State["sw"]["outlet_1"].AsText(), Is.EqualTo("off"));
+        Assert.That(((await agent.Set("sw", new() { ["outlet_1"] = "on" })).Status, power.Outlets[0].On), Is.EqualTo((SetStatus.Done, true)));
+
+        // critical: never off from afar; a cycle is the site's to allow, and it is
+        var no = await agent.Set("sw", new() { ["outlet_2"] = "off" });
+        Assert.That((no.Status, power.Outlets[1].On), Is.EqualTo((SetStatus.Rejected, true)));
+        Assert.That(no.Message, Does.Contain("critical"));
+        var cycle = await agent.Set("sw", new() { ["outlet_2"] = "cycle" });
+        Assert.That(cycle.Status, Is.EqualTo(SetStatus.Accepted), "done follows once it is on again");
+        await Task.Delay(60);
+        Assert.That(power.Outlets[1].On, Is.False, "off, for the wait");
+        await Task.Delay(600);
+        Assert.That((power.Outlets[1].On, power.Calls), Is.EqualTo((true, new List<string> { "1 off", "1 on", "2 off", "2 on" })));
+
+        Assert.That((await agent.Set("sw", new() { ["outlet_4"] = "on" })).Status, Is.EqualTo(SetStatus.Unsupported), "an outlet this switch does not have");
+        Assert.That((await agent.Set("sw", new() { ["outlet_1"] = "dim" })).Status, Is.EqualTo(SetStatus.Rejected));
+        Assert.That((await agent.Set("sw", new() { ["outlet_1"] = "off", ["outlet_3"] = "off" })).Status, Is.EqualTo(SetStatus.Unsupported), "one outlet at a time");
+        power.Connected = false;
+        Assert.That((await agent.Set("sw", new() { ["outlet_1"] = "off" })).Status, Is.EqualTo(SetStatus.Unbound));
+    }
 
     /// <summary>A camera's cooler: reported, declared settable where the driver takes a temperature, and set by `cooler` and `cooler_setpoint_c`.</summary>
     [Test]
@@ -337,6 +576,7 @@ public class ObservatoryAgentStateTests {
                 new Entity { Id = "cam", Kind = EntityKind.Component, Instance = "cam", Parent = "m" },
             },
             Instruments = { new InstrumentInfo { Id = "m", Mount = "m", Camera = "cam" } },
+            Enclosures = { new EnclosureInfo { Entity = "shed", Opening = { new OpeningInfo { Joint = "roof", Closed = 0, Open = 2400 } } } },
         };
         await agent.Bind(manifest);
 

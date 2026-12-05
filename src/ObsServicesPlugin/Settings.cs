@@ -35,12 +35,6 @@ public sealed class Settings {
         set => options.SetValueString(nameof(AgentToken), (value ?? string.Empty).Trim());
     }
 
-    /// <summary>Instrument to drive when the site has several (id, name or mount instance name). Empty = the first.</summary>
-    public string Instrument {
-        get => options.GetValueString(nameof(Instrument), string.Empty);
-        set => options.SetValueString(nameof(Instrument), (value ?? string.Empty).Trim());
-    }
-
     /// <summary>
     /// Publish telemetry but accept no tasks or commands from the service. On by default: a fresh
     /// install never hands control of the rig to anyone until this is switched off.
@@ -48,12 +42,6 @@ public sealed class Settings {
     public bool TelemetryOnly {
         get => options.GetValueBoolean(nameof(TelemetryOnly), true);
         set => options.SetValueBoolean(nameof(TelemetryOnly), value);
-    }
-
-    /// <summary>The site's <c>sequencer</c> instance this N.I.N.A. publishes itself to, when the site has several. Empty = the first.</summary>
-    public string Sequencer {
-        get => options.GetValueString(nameof(Sequencer), string.Empty);
-        set => options.SetValueString(nameof(Sequencer), (value ?? string.Empty).Trim());
     }
 
     /// <summary>Let a <c>nina.sequence</c> program replace the loaded sequence and run it. Off by default; target and template programs are always allowed.</summary>

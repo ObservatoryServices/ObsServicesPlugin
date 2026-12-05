@@ -79,6 +79,7 @@ public class ProgramTests {
             using (var cts = new CancellationTokenSource()) {
                 var run = plain.RunAsync(cts.Token);
                 await plain.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await plain.BindAsync();
                 await Task.Delay(600);
                 var state = await ServerFixture.GetAsync($"/api/sites/{siteId}/state");
                 Assert.That(state["tasks"]!.AsArray().First(t => t!["task"]!["id"]!.GetValue<string>() == taskId)!["status"]!.GetValue<string>(), Is.EqualTo("queued"));
@@ -97,6 +98,7 @@ public class ProgramTests {
 
             try {
                 await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
                 Assert.That(agent.Binding.SequencerEntity, Is.EqualTo(seq));
 
                 var done = await WaitForTask(siteId, taskId, TimeSpan.FromSeconds(30));

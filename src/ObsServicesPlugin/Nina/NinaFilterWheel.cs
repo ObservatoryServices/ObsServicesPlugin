@@ -15,6 +15,8 @@ public sealed class NinaFilterWheel : IFilterWheelDevice {
         this.profiles = profiles;
     }
 
+    public EndpointInfo? Endpoint => NinaEndpoint.Of(wheel.GetInfo(), () => wheel.GetDevice() as NINA.Equipment.Interfaces.IDevice, profiles.ActiveProfile?.FilterWheelSettings?.Id);
+
     public bool Connected => wheel.GetInfo()?.Connected == true;
 
     public IReadOnlyList<string> Filters => ProfileFilters().Select(f => f.Name).ToList();

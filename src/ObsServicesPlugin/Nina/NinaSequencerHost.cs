@@ -45,6 +45,9 @@ public sealed class NinaSequencerHost : ISequencerHost {
         this.profiles = profiles;
     }
 
+    /// <summary>The sequencer is this N.I.N.A. itself: one of it, always there.</summary>
+    public EndpointInfo? Endpoint => EndpointInfo.ByDriver("nina.advanced-sequencer", "N.I.N.A. Advanced Sequencer");
+
     public IReadOnlyList<string> Formats { get; } = new[] { SequenceFormat, TargetFormat, TemplateFormat };
 
     /// <summary>Allow a <c>nina.sequence</c> program to replace the sequence the user has loaded. Off by default.</summary>
