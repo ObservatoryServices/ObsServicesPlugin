@@ -18,6 +18,13 @@ public sealed class ObservatoryAgentOptions {
     /// </summary>
     public bool TelemetryOnly { get; set; }
 
+    /// <summary>
+    /// How long a set that moves something (a filter, the focuser, the enclosure, a park) is waited on before it is
+    /// answered <c>accepted</c> with <c>done</c> to follow; one that ends sooner is answered <c>done</c> at once.
+    /// The service gives up on a set it hears nothing of in ten seconds.
+    /// </summary>
+    public TimeSpan SetGrace { get; set; } = TimeSpan.FromSeconds(2);
+
     /// <summary>Enable tracking after a slew (mounts usually do this themselves).</summary>
     public bool EnsureTrackingAfterSlew { get; set; } = true;
 
@@ -157,8 +164,23 @@ public class ObservatoryAgent : SiteAgent {
                 cameraProps.Add(PropertyInfo.Text(Channels.CameraRoi, caps.RoiValues, "The part of the sensor read out: full, or x,y,width,height in the sensor's own pixels"));
             }
 
+            if (cam.Read() is { Connected: true } now) {
+                // the cooler: the library says it can be set, so a camera that has none, or whose driver takes no
+                // temperature, is said so; nothing is said before the camera connects
+                var settable = caps.CanSetCooler;
+                cameraProps.Add(new PropertyInfo { Name = Channels.CameraCooler, Kind = PropertyKind.Text, Values = Channels.CoolerStates.ToList(), Description = "What the cooler is doing; set on or off, or warming to bring the sensor gently back to the air's temperature, after which it is off", Writable = settable });
+                cameraProps.Add(new PropertyInfo { Name = Channels.CameraCoolerSetpointC, Kind = PropertyKind.Number, Unit = "C", Description = "The temperature the cooler is asked to hold; set it to change it", Writable = settable });
+
+                if (now.Cooler != null) {
+                    cameraProps.Add(PropertyInfo.Number(Channels.CameraCoolerPowerPct, "%", "How hard the cooler is working, 0 to 100"));
+                }
+            }
+
             if (b.CameraEntity is { } bound) {
                 if (cameraProps.Count > 0) {
+                    // (the library lets a one-off exposure be set by its length; this agent exposes for tasks only)
+                    cameraProps.Add(new PropertyInfo { Name = Channels.CameraExposureS, Kind = PropertyKind.Number, Unit = "s", Description = "Length of the exposure in progress (0 when idle)", Writable = false });
+
                     yield return new Entity { Id = bound, Kind = EntityKind.Component, Properties = cameraProps };
                 }
             } else if (CameraEntity is { } fallback) {
@@ -244,6 +266,18 @@ public class ObservatoryAgent : SiteAgent {
                 m.Set(cameraEntity, Channels.CameraTemperatureC, t);
             }
 
+            if (cam.Cooler is { } cooler) {
+                m.Set(cameraEntity, Channels.CameraCooler, CoolerStateOf(cooler.Activity));
+
+                if (cooler.SetpointC is { } setpoint) {
+                    m.Set(cameraEntity, Channels.CameraCoolerSetpointC, setpoint);
+                }
+
+                if (cooler.PowerPct is { } power) {
+                    m.Set(cameraEntity, Channels.CameraCoolerPowerPct, power);
+                }
+            }
+
             if (cam.BinX > 0 && cam.BinY > 0) {
                 m.Set(cameraEntity, Channels.CameraBinning, Channels.BinningMode(cam.BinX, cam.BinY));
                 m.Set(cameraEntity, Channels.CameraRoi, cam.Roi?.Text() ?? Channels.RoiFull);
@@ -297,6 +331,12 @@ public class ObservatoryAgent : SiteAgent {
     }
 
     /// <summary>The enclosure's <c>state</c> word; a driver that does not know is <c>error</c>, not <c>closed</c>.</summary>
+    public static string CoolerStateOf(CoolerActivity activity) => activity switch {
+        CoolerActivity.On => Channels.CoolerOn,
+        CoolerActivity.Warming => Channels.CoolerWarming,
+        _ => Channels.CoolerOff,
+    };
+
     public static string RoofStateOf(RoofActivity activity) => activity switch {
         RoofActivity.Open => Channels.RoofOpen,
         RoofActivity.Opening => Channels.RoofOpening,
@@ -654,8 +694,11 @@ public class ObservatoryAgent : SiteAgent {
     /// <summary>
     /// Property writes mapped onto the devices, with the semantics of the service's virtual agent:
     /// a slew is <c>ra_deg</c> and <c>dec_deg</c> together (accepted, then done with the axes reached);
-    /// <c>mode</c> parks, stops or tracks; a wheel takes <c>filter</c>; a focuser <c>focus</c>; a roof
-    /// its travel joint; the sequencer <c>telemetry_only</c> and <c>state = idle</c>.
+    /// <c>mode</c> parks, stops or tracks; a wheel takes <c>filter</c>; a focuser <c>focus</c>; an enclosure
+    /// <c>state</c>, its bearing and <c>following</c>; a camera <c>cooler</c> and <c>cooler_setpoint_c</c>, beside
+    /// whatever it is doing; the sequencer <c>telemetry_only</c> and <c>state = idle</c>. A set that moves
+    /// something is answered <c>done</c> when it ends within <see cref="ObservatoryAgentOptions.SetGrace"/>, and
+    /// <c>accepted</c> with <c>done</c> to follow otherwise (<see cref="SettleAsync"/>).
     /// </summary>
     protected override async Task<SetReply> OnSetAsync(string requestId, string entity, IReadOnlyDictionary<string, Value> values, CancellationToken cancellationToken) {
         var b = Binding;
@@ -682,8 +725,10 @@ public class ObservatoryAgent : SiteAgent {
                     return SetReply.Rejected($"this wheel holds {string.Join("/", wheel.Filters)}, not `{filter}`");
                 }
 
-                await wheel.ChangeFilterAsync(filter, cancellationToken).ConfigureAwait(false);
-                return SetReply.Done($"filter {filter}", Channels.Filter, filter);
+                return await SettleAsync(requestId, $"changing to {filter}", async () => {
+                    await wheel.ChangeFilterAsync(filter, cancellationToken).ConfigureAwait(false);
+                    return SetReply.Done($"filter {filter}", Channels.Filter, filter);
+                }, cancellationToken).ConfigureAwait(false);
             }
 
             return SetReply.Unsupported("only filter can be set on a wheel");
@@ -695,8 +740,10 @@ public class ObservatoryAgent : SiteAgent {
             }
 
             if (values.TryGetValue(Channels.Focus, out var f) && f.AsDouble() is { } position) {
-                await focuser.MoveAsync((int)Math.Round(position), cancellationToken).ConfigureAwait(false);
-                return SetReply.Done($"focus {focuser.Position}", Channels.Focus, focuser.Position ?? position);
+                return await SettleAsync(requestId, $"moving to {position:0}", async () => {
+                    await focuser.MoveAsync((int)Math.Round(position), cancellationToken).ConfigureAwait(false);
+                    return SetReply.Done($"focus {focuser.Position}", Channels.Focus, focuser.Position ?? position);
+                }, cancellationToken).ConfigureAwait(false);
             }
 
             return SetReply.Unsupported("only focus can be set on a focuser");
@@ -714,18 +761,15 @@ public class ObservatoryAgent : SiteAgent {
                     return SetReply.Unsupported("the driver cannot open or close it");
                 }
 
-                switch (word) {
-                    case Channels.RoofOpen:
-                        await roof.OpenAsync(cancellationToken).ConfigureAwait(false);
-                        break;
-                    case Channels.RoofClosed:
-                        await roof.CloseAsync(cancellationToken).ConfigureAwait(false);
-                        break;
-                    default:
-                        return SetReply.Unsupported("set `state` to open or closed");
+                if (word is not (Channels.RoofOpen or Channels.RoofClosed)) {
+                    return SetReply.Unsupported("set `state` to open or closed");
                 }
 
-                return SetReply.Done(word == Channels.RoofOpen ? "open" : "closed", Channels.RoofState, RoofStateOf(roof.Read().Activity));
+                var open = word == Channels.RoofOpen;
+                return await SettleAsync(requestId, open ? "opening" : "closing", async () => {
+                    await (open ? roof.OpenAsync(cancellationToken) : roof.CloseAsync(cancellationToken)).ConfigureAwait(false);
+                    return SetReply.Done(open ? "open" : "closed", Channels.RoofState, RoofStateOf(roof.Read().Activity));
+                }, cancellationToken).ConfigureAwait(false);
             }
 
             if (b.RoofAzimuthProperty is { } bearing && values.TryGetValue(bearing, out var az) && az.AsDouble() is { } degrees) {
@@ -733,8 +777,10 @@ public class ObservatoryAgent : SiteAgent {
                     return SetReply.Unsupported("the driver cannot turn it");
                 }
 
-                await roof.SlewToAzimuthAsync(degrees, cancellationToken).ConfigureAwait(false);
-                return SetReply.Done($"turned to {degrees:0.#}°", bearing, roof.Read().AzimuthDeg ?? degrees);
+                return await SettleAsync(requestId, $"turning to {degrees:0.#}°", async () => {
+                    await roof.SlewToAzimuthAsync(degrees, cancellationToken).ConfigureAwait(false);
+                    return SetReply.Done($"turned to {degrees:0.#}°", bearing, roof.Read().AzimuthDeg ?? degrees);
+                }, cancellationToken).ConfigureAwait(false);
             }
 
             if (b.RoofAzimuthProperty != null && values.TryGetValue(Channels.EnclosureFollowing, out var f) && f.AsBool() is { } follow) {
@@ -749,7 +795,102 @@ public class ObservatoryAgent : SiteAgent {
             return SetReply.Unsupported(b.RoofAzimuthProperty != null ? "set `state`, the bearing or `following`" : "set `state` to open or closed");
         }
 
+        if (CameraEntity is { } cameraEntity && entity == cameraEntity) {
+            return await SetCameraAsync(values, cancellationToken).ConfigureAwait(false);
+        }
+
         return SetReply.Unbound("this agent drives no device behind that entity");
+    }
+
+    /// <summary>
+    /// A set that moves something: <c>done</c> when the move ends within the grace, else <c>accepted</c> now and
+    /// the move's own answer when it ends. Without this a filter change or a shutter that takes longer than the
+    /// service waits for a first answer would be given up on while it was being carried out.
+    /// </summary>
+    private async Task<SetReply> SettleAsync(string requestId, string underWay, Func<Task<SetReply>> move, CancellationToken cancellationToken) {
+        var moving = Task.Run(move, CancellationToken.None);
+
+        if (await Task.WhenAny(moving, Task.Delay(options.SetGrace, cancellationToken)).ConfigureAwait(false) == moving) {
+            return await moving.ConfigureAwait(false);
+        }
+
+        _ = Task.Run(async () => {
+            SetReply end;
+
+            try {
+                end = await moving.ConfigureAwait(false);
+            } catch (NotSupportedException e) {
+                end = SetReply.Unsupported(e.Message);
+            } catch (Exception e) {
+                end = SetReply.Rejected(e.Message);
+            }
+
+            await SetEndAsync(requestId, end, cancellationToken).ConfigureAwait(false);
+        }, CancellationToken.None);
+        return SetReply.Accepted(underWay);
+    }
+
+    /// <summary>
+    /// The camera's cooler: <c>cooler_setpoint_c</c> changes what it holds, <c>cooler</c> says what it should do.
+    /// Neither has anything to do with an exposure, so a running task is not in the way and is not touched. The
+    /// service has already refused a setpoint outside the sensor's safe range.
+    /// </summary>
+    private async Task<SetReply> SetCameraAsync(IReadOnlyDictionary<string, Value> values, CancellationToken cancellationToken) {
+        const string takes = "a camera takes cooler and cooler_setpoint_c";
+
+        if (devices.Camera is not { } camera || !camera.Read().Connected) {
+            return SetReply.Unbound("the camera is not connected");
+        }
+
+        if (values.Count == 0 || values.Keys.Any(k => k is not (Channels.CameraCooler or Channels.CameraCoolerSetpointC))) {
+            return SetReply.Unsupported(takes);
+        }
+
+        if (!camera.Capabilities.CanSetCooler) {
+            return SetReply.Unsupported("this camera has no cooler that can be set");
+        }
+
+        double? setpoint = null;
+        CoolerActivity? to = null;
+
+        if (values.TryGetValue(Channels.CameraCoolerSetpointC, out var c)) {
+            if (c.AsDouble() is not { } celsius || double.IsNaN(celsius) || double.IsInfinity(celsius)) {
+                return SetReply.Rejected("cooler_setpoint_c is a temperature in °C");
+            }
+
+            setpoint = celsius;
+        }
+
+        if (values.TryGetValue(Channels.CameraCooler, out var w)) {
+            to = w.AsText() switch {
+                Channels.CoolerOff => CoolerActivity.Off,
+                Channels.CoolerOn => CoolerActivity.On,
+                Channels.CoolerWarming => CoolerActivity.Warming,
+                _ => null,
+            };
+
+            if (to == null) {
+                return SetReply.Rejected($"a cooler is set {Channels.CoolerOff}, {Channels.CoolerOn} or {Channels.CoolerWarming}, not `{w}`");
+            }
+        }
+
+        // the temperature first, so a cooler switched on in the same set goes to the new one
+        var observed = new Dictionary<string, Value>();
+        var said = new List<string>();
+
+        if (setpoint is { } asked) {
+            var holds = await camera.SetCoolerSetpointAsync(asked, cancellationToken).ConfigureAwait(false);
+            observed[Channels.CameraCoolerSetpointC] = holds;
+            said.Add($"holds {holds:0.#} °C");
+        }
+
+        if (to is { } activity) {
+            var does = CoolerStateOf(await camera.SetCoolerAsync(activity, cancellationToken).ConfigureAwait(false));
+            observed[Channels.CameraCooler] = does;
+            said.Add($"cooler {does}");
+        }
+
+        return SetReply.Done(string.Join(", ", said), observed);
     }
 
     private Task<SetReply> SetSequencerAsync(IReadOnlyDictionary<string, Value> values, CancellationToken cancellationToken) {
@@ -789,20 +930,24 @@ public class ObservatoryAgent : SiteAgent {
         if (values.TryGetValue(Channels.MountMode, out var modeValue)) {
             switch (modeValue.AsText()) {
                 case Channels.MountModeParked:
-                    await mount.ParkAsync(cancellationToken).ConfigureAwait(false);
-                    CurrentTarget = null;
-                    return SetReply.Done("parked", Channels.MountMode, Channels.MountModeParked);
+                    return await SettleAsync(requestId, "parking", async () => {
+                        await mount.ParkAsync(cancellationToken).ConfigureAwait(false);
+                        CurrentTarget = null;
+                        return SetReply.Done("parked", Channels.MountMode, Channels.MountModeParked);
+                    }, cancellationToken).ConfigureAwait(false);
                 case Channels.MountModeStopped:
                     await mount.StopAsync(cancellationToken).ConfigureAwait(false);
                     CurrentTarget = null;
                     return SetReply.Done("stopped", Channels.MountMode, Channels.MountModeStopped);
                 case Channels.MountModeTracking:
-                    if (mount.Read().State == MountState.Parked) {
-                        await mount.UnparkAsync(cancellationToken).ConfigureAwait(false);
-                    }
+                    return await SettleAsync(requestId, "unparking", async () => {
+                        if (mount.Read().State == MountState.Parked) {
+                            await mount.UnparkAsync(cancellationToken).ConfigureAwait(false);
+                        }
 
-                    await mount.SetTrackingAsync(true, cancellationToken).ConfigureAwait(false);
-                    return SetReply.Done("tracking", Channels.MountMode, Channels.MountModeTracking);
+                        await mount.SetTrackingAsync(true, cancellationToken).ConfigureAwait(false);
+                        return SetReply.Done("tracking", Channels.MountMode, Channels.MountModeTracking);
+                    }, cancellationToken).ConfigureAwait(false);
                 default:
                     return SetReply.Rejected($"mode `{modeValue}` cannot be asked for; set ra_deg/dec_deg to slew");
             }
@@ -873,7 +1018,13 @@ public class ObservatoryAgent : SiteAgent {
 
     // ---- commands ---------------------------------------------------------------------------------
 
-    protected override async Task<string?> OnCommandAsync(Command command, CancellationToken cancellationToken) {
+    /// <summary>
+    /// Commands, answered as the service's own agents answer them: <c>stop</c> is done at once; <c>park</c>,
+    /// <c>unpark</c>, <c>open_roof</c>, <c>close_roof</c> and <c>safe</c> are accepted and done when what they
+    /// asked for is so (parked; open; for <c>safe</c>, parked and closed). One still on its way that a later
+    /// command contradicts (a close while opening, a stop while parking) is cancelled and ends <c>superseded</c>.
+    /// </summary>
+    protected override async Task<CommandReply> OnCommandAsync(Command command, CancellationToken cancellationToken) {
         if (options.TelemetryOnly) {
             throw new InvalidOperationException($"{command.Kind} refused: {TelemetryOnlyReason}");
         }
@@ -884,45 +1035,74 @@ public class ObservatoryAgent : SiteAgent {
         switch (command.Kind) {
             case CommandKinds.Stop:
                 CancelRunningTasks();
+                Supersede(command, CommandKinds.Park, CommandKinds.Safe);
 
                 if (mount is { }) {
                     await mount.StopAsync(cancellationToken).ConfigureAwait(false);
                 }
 
-                return "stopped";
+                return CommandReply.Done("stopped");
 
-            case CommandKinds.Park:
+            case CommandKinds.Park: {
+                var m = RequireMount();
                 CancelRunningTasks();
-                await RequireMount().ParkAsync(cancellationToken).ConfigureAwait(false);
-                CurrentTarget = null;
-                return "parked";
-
-            case CommandKinds.Unpark:
-                await RequireMount().UnparkAsync(cancellationToken).ConfigureAwait(false);
-                return "unparked";
-
-            case CommandKinds.OpenRoof:
-                await RequireRoof().OpenAsync(cancellationToken).ConfigureAwait(false);
-                return "roof open";
-
-            case CommandKinds.CloseRoof:
-                await RequireRoof().CloseAsync(cancellationToken).ConfigureAwait(false);
-                return "roof closed";
-
-            case CommandKinds.Safe:
-                CancelRunningTasks();
-
-                if (mount is { } m && m.Read().Connected) {
-                    await m.StopAsync(cancellationToken).ConfigureAwait(false);
-                    await m.ParkAsync(cancellationToken).ConfigureAwait(false);
+                return Take(command, new[] { CommandKinds.Park, CommandKinds.Unpark }, "parking", async ct => {
+                    await m.ParkAsync(ct).ConfigureAwait(false);
                     CurrentTarget = null;
-                }
+                    await UntilAsync(() => m.Read().State == MountState.Parked, () => $"the mount reports {m.Read().State.ToString().ToLowerInvariant()}, not parked", ct).ConfigureAwait(false);
+                    return "parked";
+                }, cancellationToken);
+            }
 
-                if (options.CloseRoofOnSafe && roof is { Connected: true }) {
-                    await roof.CloseAsync(cancellationToken).ConfigureAwait(false);
-                }
+            case CommandKinds.Unpark: {
+                var m = RequireMount();
+                return Take(command, new[] { CommandKinds.Park, CommandKinds.Unpark, CommandKinds.Safe }, "unparking", async ct => {
+                    await m.UnparkAsync(ct).ConfigureAwait(false);
+                    await UntilAsync(() => m.Read().State != MountState.Parked, () => "the mount still reports parked", ct).ConfigureAwait(false);
+                    return "unparked";
+                }, cancellationToken);
+            }
 
-                return "safe";
+            case CommandKinds.OpenRoof: {
+                var r = RequireRoof();
+                return Take(command, new[] { CommandKinds.OpenRoof, CommandKinds.CloseRoof, CommandKinds.Safe }, "opening", async ct => {
+                    await r.OpenAsync(ct).ConfigureAwait(false);
+                    await UntilAsync(() => r.Read().Activity == RoofActivity.Open, () => $"the enclosure reports {RoofStateOf(r.Read().Activity)}, not open", ct).ConfigureAwait(false);
+                    return "open";
+                }, cancellationToken);
+            }
+
+            case CommandKinds.CloseRoof: {
+                var r = RequireRoof();
+                return Take(command, new[] { CommandKinds.OpenRoof, CommandKinds.CloseRoof }, "closing", async ct => {
+                    await r.CloseAsync(ct).ConfigureAwait(false);
+                    await UntilAsync(() => r.Read().Activity == RoofActivity.Closed, () => $"the enclosure reports {RoofStateOf(r.Read().Activity)}, not closed", ct).ConfigureAwait(false);
+                    return "closed";
+                }, cancellationToken);
+            }
+
+            case CommandKinds.Safe: {
+                CancelRunningTasks();
+                var parks = mount is { } pm && pm.Read().Connected ? pm : null;
+                var closes = options.CloseRoofOnSafe && roof is { Connected: true } ? roof : null;
+                return Take(command, new[] { CommandKinds.Park, CommandKinds.Unpark, CommandKinds.OpenRoof, CommandKinds.CloseRoof, CommandKinds.Safe }, closes != null ? "parking, closing" : "parking", async ct => {
+                    if (parks != null) {
+                        await parks.StopAsync(ct).ConfigureAwait(false);
+                        await parks.ParkAsync(ct).ConfigureAwait(false);
+                        CurrentTarget = null;
+                        await UntilAsync(() => parks.Read().State == MountState.Parked, () => $"the mount reports {parks.Read().State.ToString().ToLowerInvariant()}, not parked", ct).ConfigureAwait(false);
+                    }
+
+                    if (closes != null) {
+                        await closes.CloseAsync(ct).ConfigureAwait(false);
+                        await UntilAsync(() => closes.Read().Activity == RoofActivity.Closed, () => $"the enclosure reports {RoofStateOf(closes.Read().Activity)}, not closed", ct).ConfigureAwait(false);
+                    }
+
+                    // (the service means parked and closed by a safe that is done: what was left alone is said)
+                    var did = parks != null ? "parked" : "no mount is connected";
+                    return closes != null ? $"{did} and closed" : roof is { Connected: true } ? $"{did}; the enclosure is left as it is" : did;
+                }, cancellationToken);
+            }
 
             default:
                 throw new NotSupportedException(command.Kind);
@@ -930,6 +1110,83 @@ public class ObservatoryAgent : SiteAgent {
 
         IMountDevice RequireMount() => mount is { } d && d.Read().Connected ? d : throw new InvalidOperationException("mount is not connected");
         IRoofDevice RequireRoof() => roof is { Connected: true } d ? d : throw new InvalidOperationException("no roof is connected");
+    }
+
+    /// <summary>A command taken and not yet carried out.</summary>
+    private sealed class OpenCommand {
+        public OpenCommand(string kind, CancellationTokenSource stop) {
+            Kind = kind;
+            Stop = stop;
+        }
+
+        public string Kind { get; }
+
+        public CancellationTokenSource Stop { get; }
+
+        /// <summary>The kind of the later command that cut this one short.</summary>
+        public volatile string? CutBy;
+    }
+
+    private readonly List<OpenCommand> openCommands = new();
+
+    /// <summary>How long a device is given to report what its driver has just said is done.</summary>
+    private static readonly TimeSpan ReportPatience = TimeSpan.FromSeconds(15);
+
+    /// <summary>Take a command that takes time: those still on their way that it contradicts are cut short, and it is <c>done</c> when <paramref name="work"/> ends.</summary>
+    private CommandReply Take(Command command, string[] cuts, string underWay, Func<CancellationToken, Task<string?>> work, CancellationToken cancellationToken) {
+        Supersede(command, cuts);
+        var open = new OpenCommand(command.Kind, CancellationTokenSource.CreateLinkedTokenSource(cancellationToken));
+
+        lock (gate) {
+            openCommands.Add(open);
+        }
+
+        return CommandReply.Accepted(underWay, Task.Run(async () => {
+            try {
+                var note = await work(open.Stop.Token).ConfigureAwait(false);
+                return open.CutBy is { } late ? throw new CommandSupersededException($"cut short by {late}") : note;
+            } catch (Exception) when (open.CutBy is { } by) {
+                throw new CommandSupersededException($"cut short by {by}");
+            } finally {
+                lock (gate) {
+                    openCommands.Remove(open);
+                }
+
+                open.Stop.Dispose();
+            }
+        }, CancellationToken.None));
+    }
+
+    /// <summary>Cut short the open commands of these kinds: their work is cancelled and they end <c>superseded</c>.</summary>
+    private void Supersede(Command by, params string[] kinds) {
+        List<OpenCommand> cut;
+
+        lock (gate) {
+            cut = openCommands.Where(o => o.CutBy == null && kinds.Contains(o.Kind)).ToList();
+        }
+
+        foreach (var o in cut) {
+            o.CutBy = by.Kind;
+
+            try {
+                o.Stop.Cancel();
+            } catch (ObjectDisposedException) {
+                // it ended just now
+            }
+        }
+    }
+
+    /// <summary>Wait until a device reports what was asked of it (drivers answer before their state is read again); throw with <paramref name="otherwise"/> when it never does.</summary>
+    private static async Task UntilAsync(Func<bool> so, Func<string> otherwise, CancellationToken cancellationToken) {
+        var deadline = DateTime.UtcNow + ReportPatience;
+
+        while (!so()) {
+            if (DateTime.UtcNow >= deadline) {
+                throw new InvalidOperationException(otherwise());
+            }
+
+            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+        }
     }
 }
 

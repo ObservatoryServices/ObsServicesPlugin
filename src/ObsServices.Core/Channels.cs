@@ -50,6 +50,25 @@ public static class Channels {
 
     public const string CameraTemperatureC = "temperature_c";
 
+    /// <summary>
+    /// What a camera's cooler is doing: <c>off</c> | <c>on</c> | <c>warming</c>; set to say what it should do
+    /// (<c>warming</c> brings the sensor gently back to the air's temperature, after which it is <c>off</c>).
+    /// Mirrors <c>telescope_protocol::camera</c>.
+    /// </summary>
+    public const string CameraCooler = "cooler";
+
+    public const string CoolerOff = "off";
+    public const string CoolerOn = "on";
+    public const string CoolerWarming = "warming";
+
+    public static readonly string[] CoolerStates = { CoolerOff, CoolerOn, CoolerWarming };
+
+    /// <summary>The temperature the cooler is asked to hold; set to change it. <see cref="CameraTemperatureC"/> is what the sensor measures and is never set.</summary>
+    public const string CameraCoolerSetpointC = "cooler_setpoint_c";
+
+    /// <summary>How hard the cooler is working, 0 to 100.</summary>
+    public const string CameraCoolerPowerPct = "cooler_power_pct";
+
     public const string CameraStateIdle = "idle";
     public const string CameraStateReadingOut = "reading out";
 

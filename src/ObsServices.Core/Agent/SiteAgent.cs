@@ -303,11 +303,15 @@ public abstract class SiteAgent {
     protected abstract Task RunTaskAsync(TaskHandle handle);
 
     /// <summary>
-    /// Handle a command (<see cref="CommandKinds"/>); return a note for the ack or null. Throw
-    /// <see cref="NotSupportedException"/> for kinds this agent does not do; any other exception is
-    /// acked as a failure with its message.
+    /// Handle a command (<see cref="CommandKinds"/>). The service keeps a record of every command and what is
+    /// returned here moves it on, as the answers to a set do: <see cref="CommandReply.Done"/> once the command
+    /// <b>is carried out</b>; <see cref="CommandReply.Accepted"/> for one that takes time, with the work that
+    /// ends when it is so (<c>accepted</c> now, <c>done</c> then, <c>rejected</c> with the exception's text if it
+    /// throws, <c>superseded</c> for a <see cref="CommandSupersededException"/>). Throw
+    /// <see cref="NotSupportedException"/> for kinds this agent does not do (<c>unsupported</c>); any other
+    /// exception refuses it (<c>rejected</c>).
     /// </summary>
-    protected virtual Task<string?> OnCommandAsync(Command command, CancellationToken cancellationToken) => throw new NotSupportedException(command.Kind);
+    protected virtual Task<CommandReply> OnCommandAsync(Command command, CancellationToken cancellationToken) => throw new NotSupportedException(command.Kind);
 
     /// <summary>The service's preferred order for the open tasks on an instrument.</summary>
     protected virtual Task OnPlanAsync(string? instrument, IReadOnlyList<string> order, CancellationToken cancellationToken) => Task.CompletedTask;
@@ -640,6 +644,15 @@ public abstract class SiteAgent {
     public Task SetDoneAsync(string requestId, string? message = null, Dictionary<string, Value>? observed = null) =>
         SendAsync(Ack.ForSet(requestId, SetStatus.Done, message, observed, Now()));
 
+    /// <summary>The last answer to a set, whatever it is; a <c>done</c> goes out behind the state that shows it.</summary>
+    public async Task SetEndAsync(string requestId, SetReply reply, CancellationToken ct = default) {
+        if (reply.Status == SetStatus.Done) {
+            await PublishStateNowAsync(ct).ConfigureAwait(false);
+        }
+
+        await SendAsync(Ack.ForSet(requestId, reply.Status, reply.Message, reply.Observed, Now())).ConfigureAwait(false);
+    }
+
     /// <summary>Second answer to a set that was accepted: it did not get there.</summary>
     public Task SetFailedAsync(string requestId, string message) => SendAsync(Ack.ForSet(requestId, SetStatus.Rejected, message, null, Now()));
 
@@ -902,22 +915,56 @@ public abstract class SiteAgent {
             reply = SetReply.Rejected(e.Message);
         }
 
-        await SendAsync(Ack.ForSet(command.Id, reply.Status, reply.Message, reply.Observed, Now())).ConfigureAwait(false);
+        await SetEndAsync(command.Id, reply, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Every command is answered with how far it got (the service keeps a record of it and gives up on one it
+    /// hears nothing of in ten seconds): <c>accepted</c> and later <c>done</c> for one that takes time,
+    /// <c>done</c> at once for one that does not, and a refusal otherwise.
+    /// </summary>
     private async Task HandleCommandAsync(Command command, CancellationToken ct) {
-        Ack ack;
-
         try {
-            var note = await OnCommandAsync(command, ct).ConfigureAwait(false);
-            ack = new Ack { CommandId = command.Id, Ok = true, Message = note, T = Now() };
+            var reply = await OnCommandAsync(command, ct).ConfigureAwait(false);
+
+            if (reply.Until is { } until) {
+                await SendAsync(Ack.ForSet(command.Id, SetStatus.Accepted, reply.Message, null, Now())).ConfigureAwait(false);
+                var note = await until.ConfigureAwait(false);
+                await CommandEndAsync(command.Id, SetStatus.Done, note, ct).ConfigureAwait(false);
+            } else {
+                await CommandEndAsync(command.Id, SetStatus.Done, reply.Message, ct).ConfigureAwait(false);
+            }
+        } catch (CommandSupersededException e) {
+            await CommandEndAsync(command.Id, SetStatus.Superseded, e.Message, ct).ConfigureAwait(false);
         } catch (NotSupportedException) {
-            ack = new Ack { CommandId = command.Id, Ok = false, Message = $"{command.Kind} not supported", T = Now() };
+            await CommandEndAsync(command.Id, SetStatus.Unsupported, $"{command.Kind} not supported", ct).ConfigureAwait(false);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            // the session is over: the service has given its own verdict on what was open
         } catch (Exception e) {
-            ack = new Ack { CommandId = command.Id, Ok = false, Message = e.Message, T = Now() };
+            await CommandEndAsync(command.Id, SetStatus.Rejected, e.Message, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task CommandEndAsync(string commandId, SetStatus status, string? message, CancellationToken ct) {
+        if (status == SetStatus.Done) {
+            await PublishStateNowAsync(ct).ConfigureAwait(false);
         }
 
-        await SendAsync(ack).ConfigureAwait(false);
+        await SendAsync(Ack.ForSet(commandId, status, message, null, Now())).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The devices' state, sent now and ahead of what is sent next: a <c>done</c> never arrives before the values
+    /// that show it.
+    /// </summary>
+    protected async Task PublishStateNowAsync(CancellationToken ct) {
+        try {
+            if (await StateAsync(ct).ConfigureAwait(false) is { } state) {
+                await PublishAsync(state).ConfigureAwait(false);
+            }
+        } catch (Exception e) {
+            Log(Level.Info, $"state before a done: {e.Message}");
+        }
     }
 
     // ---- the task queue ------------------------------------------------------------------------

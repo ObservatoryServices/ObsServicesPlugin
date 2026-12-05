@@ -1,5 +1,6 @@
 using NINA.Equipment.Equipment.MyCamera;
 using NUnit.Framework;
+using ObsServices.Core.Devices;
 using ObsServices.Core.Protocol;
 using ObsServicesPlugin.Nina;
 
@@ -30,6 +31,22 @@ namespace ObsServicesPlugin.Tests {
             Assert.That((s.SubSambleRectangle.X, s.SubSambleRectangle.Y, s.SubSambleRectangle.Width, s.SubSambleRectangle.Height), Is.EqualTo((100.0, 50.0, 800.0, 600.0)), "as asked; the driver divides by the binning itself");
             Assert.That(NinaCamera.Describe(2, new Roi(100, 50, 800, 600)), Is.EqualTo("2×2 800×600 at 100,50"));
             Assert.That(NinaCamera.Describe(1, null), Is.Empty);
+        }
+
+        [Test]
+        public void ACoolerIsWarmingOnlyWhileOurWarmUpRunsAndThenSaysTheSetpointItHeld() {
+            var on = NinaCamera.CoolerState(true, false, -10, null, 42);
+            Assert.That((on.Activity, on.SetpointC, on.PowerPct), Is.EqualTo((CoolerActivity.On, (double?)-10.0, (double?)42.0)));
+
+            // N.I.N.A. steps the driver's setpoint up while it warms: the one held before is what is said
+            var warming = NinaCamera.CoolerState(true, true, 4, -10, 12);
+            Assert.That((warming.Activity, warming.SetpointC), Is.EqualTo((CoolerActivity.Warming, (double?)-10.0)));
+
+            var off = NinaCamera.CoolerState(false, true, 20, -10, 0);
+            Assert.That((off.Activity, off.SetpointC), Is.EqualTo((CoolerActivity.Off, (double?)20.0)), "the cooler is off: the warm-up is over whatever the run says");
+
+            var unknown = NinaCamera.CoolerState(true, false, double.NaN, null, double.NaN);
+            Assert.That((unknown.SetpointC, unknown.PowerPct), Is.EqualTo(((double?)null, (double?)null)), "a driver that reports neither says nothing of them");
         }
     }
 }

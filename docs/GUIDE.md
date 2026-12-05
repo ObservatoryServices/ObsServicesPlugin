@@ -167,6 +167,9 @@ Outside a task the container never runs, so it is safe anywhere.
 | A request for 2×2 is refused by the service | the camera was not connected when the plugin last declared it, or N.I.N.A. lists no such mode; connect the camera and the declaration follows |
 | Frames come back *refused: binned 1×1* | an older plugin ignored the mode; this one reads out in it |
 | The dome or roof shows nothing on the service | N.I.N.A.'s dome is not connected, or the site's assembly has no roof, clamshell or dome part; the plugin binds the site's first enclosure |
+| A park or a roof command shows *timeout* on the service although it worked | the plugin is older than the command records (update it), or the move took over three minutes, which is the service's own limit |
+| The cooler cannot be set from the service | N.I.N.A.'s camera driver takes no temperature (`CanSetTemperature`), the camera is not connected, or the plugin is in telemetry-only mode |
+| The cooler reads *on* while N.I.N.A. is warming the camera | the warm-up was started in N.I.N.A.'s camera panel, which a plugin cannot see; one asked for from the service reads *warming* |
 | The dome reads *error* | the shutter driver reports a fault or does not know where the shutter is |
 
 When in doubt, read the night back from the service's log page before opening N.I.N.A.'s files.

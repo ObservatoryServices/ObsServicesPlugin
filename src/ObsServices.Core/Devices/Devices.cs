@@ -68,9 +68,20 @@ public enum CameraActivity {
     ReadingOut,
 }
 
+public enum CoolerActivity {
+    Off,
+    On,
+    /// <summary>Being brought gently back to the air's temperature, after which it is off.</summary>
+    Warming,
+}
+
+/// <summary>A camera's cooler: what it is doing, what it is asked to hold and how hard it works (0 to 100).</summary>
+public sealed record CoolerReading(CoolerActivity Activity, double? SetpointC, double? PowerPct);
+
 /// <param name="BinX">The binning the camera is set to now (0 = unknown).</param>
 /// <param name="Roi">The part of the sensor the camera is set to read out; null = the whole frame.</param>
-public sealed record CameraReading(bool Connected, CameraActivity Activity, double? TemperatureC, double ExposureSeconds, double ExposureRemainingSeconds, int BinX = 0, int BinY = 0, Roi? Roi = null) {
+/// <param name="Cooler">The cooler; null on a camera that has none.</param>
+public sealed record CameraReading(bool Connected, CameraActivity Activity, double? TemperatureC, double ExposureSeconds, double ExposureRemainingSeconds, int BinX = 0, int BinY = 0, Roi? Roi = null, CoolerReading? Cooler = null) {
     public static readonly CameraReading Disconnected = new(false, CameraActivity.Disconnected, null, 0, 0);
 }
 
@@ -78,7 +89,8 @@ public sealed record CameraReading(bool Connected, CameraActivity Activity, doub
 /// What the camera can do, as the agent declares it (v9): the binning modes it has, whether it reads out a part of
 /// the sensor on request, and the sensor's size in its own pixels. Empty while the camera is not connected.
 /// </summary>
-public sealed record CameraCapabilities(IReadOnlyList<(int X, int Y)> BinningModes, bool CanSubSample, int SensorWidth, int SensorHeight) {
+/// <param name="CanSetCooler">The cooler can be switched and given a temperature to hold.</param>
+public sealed record CameraCapabilities(IReadOnlyList<(int X, int Y)> BinningModes, bool CanSubSample, int SensorWidth, int SensorHeight, bool CanSetCooler = false) {
     public static readonly CameraCapabilities Unknown = new(Array.Empty<(int, int)>(), false, 0, 0);
 
     /// <summary>The modes as the camera's <c>binning</c> property lists them (<c>1x1</c>, <c>2x2</c>, …; non-square ones too, the service skips those).</summary>
@@ -107,6 +119,16 @@ public interface ICameraDevice {
 
     /// <summary>Take and store one frame; returns when it is downloaded. Cancellation aborts the exposure.</summary>
     Task ExposeAsync(ExposureRequest request, CancellationToken cancellationToken);
+
+    /// <summary>Change the temperature the cooler holds, whatever the camera is doing; returns what the driver then reports. Kept while the cooler is off.</summary>
+    Task<double> SetCoolerSetpointAsync(double celsius, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Say what the cooler should do, whatever the camera is doing; returns what it is then doing.
+    /// <see cref="CoolerActivity.Warming"/> starts a warm-up and returns at once (the cooler is off when it ends;
+    /// one that is off already stays off); on or off ends a warm-up under way.
+    /// </summary>
+    Task<CoolerActivity> SetCoolerAsync(CoolerActivity to, CancellationToken cancellationToken);
 }
 
 public interface IFilterWheelDevice {

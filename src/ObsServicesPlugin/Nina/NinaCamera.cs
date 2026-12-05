@@ -4,6 +4,7 @@ using NINA.Core.Model;
 using NINA.Core.Model.Equipment;
 using NINA.Core.Utility;
 using NINA.Equipment.Equipment.MyCamera;
+using NINA.Equipment.Interfaces;
 using NINA.Equipment.Interfaces.Mediator;
 using NINA.Equipment.Model;
 using NINA.Image.ImageData;
@@ -45,6 +46,149 @@ public sealed class NinaCamera : ICameraDevice {
             return CameraReading.Disconnected;
         }
 
+        return ReadCamera(info) with { Cooler = CoolerOf(info) };
+    }
+
+    // ---- the cooler ---------------------------------------------------------------------------------
+    //
+    // The mediator offers N.I.N.A.'s cool and warm routines but no plain switch, so on, off and the temperature
+    // to hold are written to the driver itself, as N.I.N.A.'s own camera panel does. Warming is N.I.N.A.'s
+    // routine, which steps the driver's setpoint up over the profile's warming time and then switches the cooler
+    // off; while it runs the setpoint reported is the one that was held before, and the driver is given it back
+    // when the warm-up ends, so that `on` afterwards returns to it.
+
+    /// <summary>The warm-up used when the profile asks for none: a setpoint jumped to ambient is not gentle.</summary>
+    public static readonly TimeSpan DefaultWarming = TimeSpan.FromMinutes(10);
+
+    private readonly object coolerGate = new();
+    private CancellationTokenSource? warmingStop;
+    private Task? warmingRun;
+    private double? heldSetpoint;
+
+    private ICamera? Driver => camera.GetInfo() is { Connected: true } ? camera.GetDevice() as ICamera : null;
+
+    private ICamera RequireDriver() => Driver ?? throw new InvalidOperationException("the camera is not connected");
+
+    /// <summary>The cooler as N.I.N.A. last read it; null on a camera that takes no temperature.</summary>
+    private CoolerReading? CoolerOf(CameraInfo info) {
+        if (!info.CanSetTemperature) {
+            return null;
+        }
+
+        double? held;
+        bool warming;
+
+        lock (coolerGate) {
+            warming = warmingRun is { IsCompleted: false };
+            held = heldSetpoint;
+        }
+
+        return CoolerState(info.CoolerOn, warming, info.TemperatureSetPoint, held, info.CoolerPower);
+    }
+
+    /// <summary>What is reported of a cooler: <c>warming</c> only while a warm-up of ours runs on a cooler still on, and then the setpoint held before it.</summary>
+    public static CoolerReading CoolerState(bool coolerOn, bool warming, double driverSetpoint, double? heldSetpoint, double power) {
+        var activity = !coolerOn ? CoolerActivity.Off : warming ? CoolerActivity.Warming : CoolerActivity.On;
+        var setpoint = warming && heldSetpoint is { } held ? held : driverSetpoint;
+        return new CoolerReading(activity, double.IsNaN(setpoint) ? null : setpoint, double.IsNaN(power) ? null : Math.Clamp(power, 0, 100));
+    }
+
+    public Task<double> SetCoolerSetpointAsync(double celsius, CancellationToken cancellationToken) {
+        var driver = RequireDriver();
+
+        lock (coolerGate) {
+            if (warmingRun is { IsCompleted: false }) {
+                // N.I.N.A. is stepping the driver's setpoint: this is the one to return to
+                heldSetpoint = celsius;
+                return Task.FromResult(celsius);
+            }
+        }
+
+        driver.TemperatureSetPoint = celsius;
+        var reported = driver.TemperatureSetPoint;
+        return Task.FromResult(double.IsNaN(reported) ? celsius : reported);
+    }
+
+    public async Task<CoolerActivity> SetCoolerAsync(CoolerActivity to, CancellationToken cancellationToken) {
+        var driver = RequireDriver();
+
+        if (to == CoolerActivity.Warming) {
+            lock (coolerGate) {
+                if (warmingRun is { IsCompleted: false }) {
+                    return CoolerActivity.Warming;
+                }
+
+                if (!driver.CoolerOn) {
+                    // (warming a cooler that is off is nothing to do: it stays off)
+                    return CoolerActivity.Off;
+                }
+
+                var before = driver.TemperatureSetPoint;
+                heldSetpoint = double.IsNaN(before) ? null : before;
+                var stop = warmingStop = new CancellationTokenSource();
+                var minutes = profiles.ActiveProfile.CameraSettings.WarmingDuration;
+                var over = minutes > 0 ? TimeSpan.FromMinutes(minutes) : DefaultWarming;
+                warmingRun = Task.Run(() => WarmAsync(over, stop));
+            }
+
+            return CoolerActivity.Warming;
+        }
+
+        await EndWarmingAsync().ConfigureAwait(false);
+        driver.CoolerOn = to == CoolerActivity.On;
+        return driver.CoolerOn ? CoolerActivity.On : CoolerActivity.Off;
+    }
+
+    private async Task WarmAsync(TimeSpan over, CancellationTokenSource stop) {
+        try {
+            await camera.WarmCamera(over, new Progress<ApplicationStatus>(), stop.Token).ConfigureAwait(false);
+        } catch (OperationCanceledException) {
+            // switched on or off meanwhile
+        } catch (Exception e) {
+            Logger.Warning($"ObsServices: warming the camera ended early: {e.Message}");
+        } finally {
+            // the driver gets back the temperature it held, so `on` returns to it
+            double? held;
+
+            lock (coolerGate) {
+                held = heldSetpoint;
+                heldSetpoint = null;
+            }
+
+            try {
+                if (held is { } celsius && Driver is { } driver) {
+                    driver.TemperatureSetPoint = celsius;
+                }
+            } catch (Exception e) {
+                Logger.Warning($"ObsServices: the cooler's setpoint could not be put back to {held:0.#} °C: {e.Message}");
+            }
+
+            stop.Dispose();
+        }
+    }
+
+    /// <summary>End a warm-up under way and wait until N.I.N.A. has let go of the setpoint.</summary>
+    private async Task EndWarmingAsync() {
+        Task? run;
+
+        lock (coolerGate) {
+            run = warmingRun;
+
+            if (run is { IsCompleted: false }) {
+                try {
+                    warmingStop?.Cancel();
+                } catch (ObjectDisposedException) {
+                    // it ended just now
+                }
+            }
+        }
+
+        if (run != null) {
+            await run.ConfigureAwait(false);
+        }
+    }
+
+    private CameraReading ReadCamera(CameraInfo info) {
         lock (gate) {
             var activity = info.CameraState switch {
                 CameraStates.Exposing or CameraStates.Waiting => CameraActivity.Exposing,
@@ -95,7 +239,7 @@ public sealed class NinaCamera : ICameraDevice {
                 modes.Add((1, 1));
             }
 
-            return new CameraCapabilities(modes, info.CanSubSample, info.XSize, info.YSize);
+            return new CameraCapabilities(modes, info.CanSubSample, info.XSize, info.YSize, info.CanSetTemperature);
         }
     }
 

@@ -143,6 +143,24 @@ public enum SetStatus {
     Timeout,
 }
 
+/// <summary>
+/// What an agent answers a command with (stop, park, open_roof, …): carried out, or taken and under way with
+/// the work that ends when it is so and gives the last word on it.
+/// </summary>
+public sealed record CommandReply(string? Message, Task<string?>? Until = null) {
+    /// <summary>The command is carried out.</summary>
+    public static CommandReply Done(string? message = null) => new(message);
+
+    /// <summary>Taken, and on its way: <c>done</c> follows when <paramref name="until"/> ends.</summary>
+    public static CommandReply Accepted(string? message, Task<string?> until) => new(message, until);
+}
+
+/// <summary>A later command cut this one short: it ends <c>superseded</c>, which is no failure.</summary>
+public sealed class CommandSupersededException : Exception {
+    public CommandSupersededException(string message) : base(message) {
+    }
+}
+
 /// <summary>What an agent answers a <c>set</c> with. See <see cref="SetStatus"/>.</summary>
 public sealed record SetReply(SetStatus Status, string? Message = null, Dictionary<string, Value>? Observed = null) {
     public static SetReply Done(string? message = null, Dictionary<string, Value>? observed = null) => new(SetStatus.Done, message, observed);

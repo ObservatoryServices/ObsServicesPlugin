@@ -122,6 +122,86 @@ public class ImageTests {
         }
     }
 
+    /// <summary>The cooler is set from the service beside whatever the camera is doing: a running task is not in the way and is not touched.</summary>
+    [Test]
+    public async Task ACoolerIsSetBesideARunningTask() {
+        var siteId = await CreateSiteWithUploader("cscool-", "edgehd_imaging.json");
+
+        try {
+            var manifest = await ServerFixture.GetAsync($"/api/sites/{siteId}/entities");
+            var mount = manifest["instruments"]![0]!["id"]!.GetValue<string>();
+            var token = (await ServerFixture.PostAsync($"/api/sites/{siteId}/agent-tokens", new { label = "cool" }))["token"]!.GetValue<string>();
+            var agent = TestAgent.Create(ServerFixture.BaseUrl!, siteId, token, Lat, Lon, spoolDir: spoolDir);
+            agent.StateInterval = TimeSpan.FromMilliseconds(200);
+            using var runCts = new CancellationTokenSource();
+            var runner = agent.RunAsync(runCts.Token);
+
+            async Task<JsonNode> Set(object values) {
+                var set = await ServerFixture.PostAsync($"/api/sites/{siteId}/set", new { entity = agent.CameraEntity, values });
+                return await WaitFor(async () => {
+                    var r = await ServerFixture.GetAsync($"/api/sites/{siteId}/set/{set["id"]!.GetValue<string>()}");
+                    return r["status"]!.GetValue<string>() is "pending" or "accepted" ? null : r;
+                }, TimeSpan.FromSeconds(10), "the set's end");
+            }
+
+            try {
+                await agent.Ready.WaitAsync(TimeSpan.FromSeconds(10));
+                var cam = agent.CameraEntity!;
+
+                // the cooler is reported, and the declaration says it can be set
+                var state = await WaitForState(siteId, s => s["latest"]![Channels.Channel(cam, Channels.CameraCooler)]?.GetValue<string>() == "on", TimeSpan.FromSeconds(5));
+                Assert.That(state["latest"]![Channels.Channel(cam, Channels.CameraCoolerSetpointC)]!.GetValue<double>(), Is.EqualTo(-10.0));
+                var entity = (await ServerFixture.GetAsync($"/api/sites/{siteId}/entities"))["entities"]!.AsArray().First(e => e!["id"]!.GetValue<string>() == cam)!;
+                Assert.That(entity["properties"]!.AsArray().Where(p => p!["writable"]?.GetValue<bool>() == true).Select(p => p!["name"]!.GetValue<string>()), Is.EquivalentTo(new[] { Channels.CameraCooler, Channels.CameraCoolerSetpointC }));
+
+                // a long task is running on the instrument
+                agent.Clock.TimeScale = 1.0;
+                var record = await ServerFixture.PostAsync($"/api/sites/{siteId}/tasks", new {
+                    name = "Vega long",
+                    instrument = mount,
+                    target = new { name = "Vega", ra_deg = 279.23, dec_deg = 38.78 },
+                    sequence = new[] { new { filter = "L", seconds = 600, count = 1 } },
+                });
+                var taskId = record["task"]!["id"]!.GetValue<string>();
+                await WaitForState(siteId, s => s["tasks"]!.AsArray().Any(t => t!["task"]!["id"]!.GetValue<string>() == taskId && t["status"]!.GetValue<string>() == "running") && agent.Camera.Read().Activity == ObsServices.Core.Devices.CameraActivity.Exposing, TimeSpan.FromSeconds(20));
+
+                // the cooler is set all the same: not busy, and the task goes on
+                var held = await Set(new { cooler_setpoint_c = -20.0 });
+                Assert.That(held["status"]!.GetValue<string>(), Is.EqualTo("done"), held.ToJsonString());
+                Assert.That(held["observed"]![Channels.CameraCoolerSetpointC]!.GetValue<double>(), Is.EqualTo(-20.0));
+                var warming = await Set(new { cooler = "warming" });
+                Assert.That((warming["status"]!.GetValue<string>(), warming["observed"]![Channels.CameraCooler]!.GetValue<string>()), Is.EqualTo(("done", "warming")), warming.ToJsonString());
+                state = await WaitForState(siteId, s => s["latest"]![Channels.Channel(cam, Channels.CameraCooler)]?.GetValue<string>() == "warming", TimeSpan.FromSeconds(5));
+                Assert.That(state["latest"]![Channels.Channel(cam, Channels.CameraCoolerSetpointC)]!.GetValue<double>(), Is.EqualTo(-20.0));
+                Assert.That(state["tasks"]!.AsArray().Single(t => t!["task"]!["id"]!.GetValue<string>() == taskId)!["status"]!.GetValue<string>(), Is.EqualTo("running"), "the task was not cancelled for it");
+                Assert.That(agent.Camera.Read().Activity, Is.EqualTo(ObsServices.Core.Devices.CameraActivity.Exposing));
+
+                // the warm-up ends: off, by itself
+                agent.Camera.FinishWarming();
+                await WaitForState(siteId, s => s["latest"]![Channels.Channel(cam, Channels.CameraCooler)]?.GetValue<string>() == "off", TimeSpan.FromSeconds(5));
+
+                // a setpoint outside what the sensor is safe in never reaches the agent
+                agent.Camera.CoolerCalls.Clear();
+                var hot = await ServerFixture.Admin.PostAsJsonAsync($"/api/sites/{siteId}/set", new { entity = cam, values = new { cooler_setpoint_c = -80.0 } });
+                var hotText = await hot.Content.ReadAsStringAsync();
+                Assert.That(!hot.IsSuccessStatusCode || JsonNode.Parse(hotText)!["status"]!.GetValue<string>() == "rejected", Is.True, hotText);
+                Assert.That(agent.Camera.CoolerCalls, Is.Empty);
+
+                // what the sensor measures is not set
+                var measured = await ServerFixture.Admin.PostAsJsonAsync($"/api/sites/{siteId}/set", new { entity = cam, values = new { temperature_c = -20.0 } });
+                var measuredText = await measured.Content.ReadAsStringAsync();
+                Assert.That(!measured.IsSuccessStatusCode || JsonNode.Parse(measuredText)!["status"]!.GetValue<string>() is "rejected" or "unsupported", Is.True, measuredText);
+
+                await ServerFixture.DeleteAsync($"/api/sites/{siteId}/tasks/{taskId}");
+            } finally {
+                runCts.Cancel();
+                try { await runner; } catch (OperationCanceledException) { }
+            }
+        } finally {
+            await ServerFixture.DeleteAsync($"/api/sites/{siteId}");
+        }
+    }
+
     private static bool Received(JsonNode record) =>
         record["copies"]!.AsArray().Any(c => c!["state"]!.GetValue<string>() is "received" or "archived" or "vaulted");
 

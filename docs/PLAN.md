@@ -598,3 +598,45 @@ open it (`opening: [{joint, closed, open}]`) and, for a dome, the property that 
 - Follow-up (same day): the agent used to open the roof before every task. The user: a closed dome is often
   deliberate (testing). Now `ObservatoryAgentOptions.OpenEnclosureForTasks` (plugin setting *Open the dome for
   tasks*, default off); off, the task runs under the closed enclosure and says so once as a warn event.
+
+## Command records and the camera's cooler (2026-12-04; protocol stays 10)
+
+Two things from the service (`8527749` commands have a record and a status; `9193b43` the cooler is set from the
+service). Proposed, agreed and done the same day.
+
+**Commands.** The service now keeps a `CommandRequest` per command and times it out when nothing is heard in 10 s
+(`SET_ACK_TIMEOUT`) or it is accepted and not done in 180 s. The plugin used to wait for the whole park or roof move
+and then send a bare `ok`, so anything slower than 10 s read `timeout` although it was carried out.
+
+- `SiteAgent.OnCommandAsync` returns a `CommandReply`: `Done(message)` or `Accepted(message, until)`, as Python's
+  `Accepted(message, until)`. `HandleCommandAsync` sends acks with a status (`accepted`, `done`, `rejected`,
+  `unsupported`, `superseded` for a `CommandSupersededException`) and publishes the state ahead of every `done`
+  (`PublishStateNowAsync`; also ahead of a set's `done`, `SetEndAsync`).
+- `ObservatoryAgent`: `stop` done at once; `park`, `unpark`, `open_roof`, `close_roof`, `safe` through `Take`, done
+  when the device reads so (`UntilAsync`, 15 s for a driver's state to catch up, else rejected with what it reports).
+  Open commands are kept; `Supersede` cancels those a later one contradicts, with the virtual agent's table (stop
+  cuts park and safe; open cuts close and safe; close cuts open; safe cuts all; park and unpark cut each other).
+- Sets that move something go through `SettleAsync`: done when the move ends within `SetGrace` (2 s), else accepted
+  and the move's own answer when it ends. Filter, focus, enclosure state and bearing, mode parked/tracking.
+- Chosen: `safe` with close-on-safe off is `done` with "parked; the enclosure is left as it is", not a refusal.
+- Not fixable here: the service's 180 s limit on accepted-and-not-done.
+
+**Cooler.** `Channels.CameraCooler` (`off`/`on`/`warming`), `CameraCoolerSetpointC`, `CameraCoolerPowerPct`;
+`CoolerReading` on `CameraReading`, `CameraCapabilities.CanSetCooler`, `ICameraDevice.SetCoolerSetpointAsync` and
+`SetCoolerAsync`. The agent declares `cooler` and the setpoint writable or not as the driver can, reports the three,
+and takes the sets in `SetCameraAsync` beside any task (sets never went through the task path). It also declares
+`exposure_s` not writable: the library lets a one-off exposure be set and this agent has none.
+
+- `NinaCamera`: the mediator has `CoolCamera`/`WarmCamera` and no plain switch, so on, off and the setpoint are
+  written to the driver (`GetDevice()` as `ICamera`). Chosen: `on` is straight on, no ramp (N.I.N.A.'s ramp steps
+  the reported setpoint). `warming` is `WarmCamera` over the profile's `WarmingDuration` (`DefaultWarming`, 10 min,
+  when it is 0), answered `done` at once with `warming` observed since it outlasts the service's 180 s; the setpoint
+  held before is reported while it runs and written back when it ends.
+- Limits: a warm-up started in N.I.N.A.'s panel is invisible (`TempChangeRunning` is on the view model); a camera
+  with a cooler switch and no settable temperature reports no cooler.
+- Tests: `ACoolerIsReportedDeclaredAndSet`, `ASlowSetIsAcceptedRatherThanWaitedOn`,
+  `CommandsAreDoneWhenCarriedOutAndCutShortByALaterOne`; against the server `ACoolerIsSetBesideARunningTask` (not
+  busy during a 600 s exposure, out-of-range setpoint refused at the door) and command records in
+  `AgentJoinsSiteRunsTasksAndAnswersCommands` (done, unsupported, superseded, safe). 82 pass. Plugin side:
+  `NinaCameraTests` (`CoolerState`), which runs on Windows only.
+
