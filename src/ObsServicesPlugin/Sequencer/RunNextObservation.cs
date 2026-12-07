@@ -618,6 +618,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             te.Offset = slot.Offset ?? -1;
             te.Binning = (binning is { } b && b > 0 ? new BinningMode((short)b, (short)b) : null)!; // null: as the camera stands, so one task's mode does not leak into the next
             te.Roi = roi;
+            te.Slot = (plan.TaskId, slot.Index, plan.Attempt); // stamped on the frame itself; the mark below is for frames other steps take meanwhile
 
             plugin.Slots.Mark(plan.TaskId, slot.Index, plan.Attempt);
             (plugin.Devices.Camera as NinaCamera)?.ExpectExposure(slot.Seconds); // so the camera telemetry shows the length and countdown

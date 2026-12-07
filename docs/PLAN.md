@@ -672,3 +672,17 @@ The service now owns which part is which device. Decided with the user:
 - Later: endpoints for rotator, weather, safety and guider (the service cannot bind the last three yet).
 - Untested on real hardware: N.I.N.A.'s device ids across driver kinds, the switch hub's ordering of writable
   switches, and identify on a real wheel and focuser.
+
+## A task's last frame carried the next task's target (2026-12-06)
+
+In sequence mode `TaskExposure` processed a frame in the background after its step returned and read the target
+(name, coordinates, position angle) only then. Run next observation holds one `InputTarget` and points it at each
+task in turn, so the last frame of a task could be stamped with the next task's target; the file name and the spool
+copy's name followed. Separately, `SlotRegistry.Resolve` takes a mark made up to 2 s after the exposure's start, so
+with exposures under about 2 s on an unchanged target the next task's first mark could claim that frame's slot.
+
+- `TaskExposure.SubjectOf` copies the target and the slot by value when the exposure starts; `Stamp` writes them
+  into the metadata, the slot as `OBSTASK`/`OBSFRAME`/`OBSTRY`, so the frame hook reads the slot from the frame and
+  does not consult the registry for it. Run next observation sets `TaskExposure.Slot` per exposure.
+- The registry mark stays for frames other instructions take during a task, and for program-run tasks.
+- Tests: `TaskExposureTests` (Windows only). Not reproduced on a rig; found by reading the code.
