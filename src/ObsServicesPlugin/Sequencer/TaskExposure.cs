@@ -1,11 +1,13 @@
 using System.ComponentModel.Composition;
 using Newtonsoft.Json;
+using NINA.Astrometry;
 using NINA.Core.Model;
 using NINA.Core.Model.Equipment;
 using NINA.Core.Utility;
 using NINA.Equipment.Equipment.MyCamera;
 using NINA.Equipment.Interfaces.Mediator;
 using NINA.Equipment.Model;
+using NINA.Image.ImageData;
 using NINA.Image.Interfaces;
 using NINA.Profile.Interfaces;
 using NINA.Sequencer.Container;
@@ -47,6 +49,48 @@ public class TaskExposure : SequenceItem, IExposureItem, IValidatable {
     private string imageType = CaptureSequence.ImageTypes.LIGHT;
     private int exposureCount;
     private Roi? roi;
+
+    /// <summary>The task slot the next exposure fills, set by Run next observation; null for an exposure of no task.</summary>
+    public (string TaskId, int Index, int Attempt)? Slot { get; set; }
+
+    /// <summary>What a frame is of, as it stood when its exposure started.</summary>
+    public sealed record Subject(string? TargetName, Coordinates? Coordinates, double PositionAngle, (string TaskId, int Index, int Attempt)? Slot);
+
+    /// <summary>
+    /// The target and the slot now, by value. A frame is processed in the background after its exposure step has
+    /// returned, and by then Run next observation may have pointed the same target object at the next task: reading
+    /// the target then put the next task's name and coordinates on the last frame of the one before.
+    /// </summary>
+    public static Subject SubjectOf(InputTarget? target, (string TaskId, int Index, int Attempt)? slot) {
+        if (target == null) {
+            return new Subject(null, null, 0, slot);
+        }
+
+        var c = target.InputCoordinates?.Coordinates;
+        return new Subject(
+            target.DeepSkyObject?.NameAsAscii ?? target.TargetName,
+            c == null ? null : new Coordinates(Angle.ByDegree(c.RADegrees), Angle.ByDegree(c.Dec), c.Epoch),
+            target.PositionAngle,
+            slot);
+    }
+
+    /// <summary>Writes the subject into a frame's metadata: the target, and the task slot as the keywords the frame hook reads back.</summary>
+    public static void Stamp(ImageMetaData meta, Subject subject) {
+        if (subject.TargetName != null) {
+            meta.Target.Name = subject.TargetName;
+            meta.Target.PositionAngle = subject.PositionAngle;
+
+            if (subject.Coordinates != null) {
+                meta.Target.Coordinates = subject.Coordinates;
+            }
+        }
+
+        if (subject.Slot is { } slot && NinaFrameSource.SlotOf(meta).TaskId == null) {
+            meta.GenericHeaders.Add(new StringMetaDataHeader(NinaCamera.TaskKey, slot.TaskId, "observatory service task"));
+            meta.GenericHeaders.Add(new IntMetaDataHeader(NinaCamera.FrameKey, slot.Index, "exposure number within the task, 0-based"));
+            meta.GenericHeaders.Add(new IntMetaDataHeader(NinaCamera.AttemptKey, slot.Attempt, "starts of the task before this run"));
+        }
+    }
 
     [ImportingConstructor]
     public TaskExposure(IProfileService profileService, ICameraMediator cameraMediator, IImagingMediator imagingMediator, IImageSaveMediator imageSaveMediator, IImageHistoryVM imageHistoryVM) {
@@ -137,7 +181,8 @@ public class TaskExposure : SequenceItem, IExposureItem, IValidatable {
 
     public override async Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
         var info = cameraMediator.GetInfo();
-        var dsoContainer = RetrieveTarget(Parent);
+        // by value, now: the processing below outlives this step
+        var subject = SubjectOf(RetrieveTarget(Parent)?.Target, Slot);
         var bin = binning ?? (info is { Connected: true, BinX: > 0, BinY: > 0 } ? new BinningMode(info.BinX, info.BinY) : new BinningMode(1, 1));
         var capture = new CaptureSequence(ExposureTime, ImageType, null, bin, 1) {
             Gain = Gain,
@@ -165,24 +210,19 @@ public class TaskExposure : SequenceItem, IExposureItem, IValidatable {
             await imageProcessingTask;
         }
 
-        imageProcessingTask = ProcessImageData(dsoContainer, exposureData, progress, token);
+        imageProcessingTask = ProcessImageData(subject, exposureData, progress, token);
         ExposureCount++;
     }
 
-    private async Task ProcessImageData(IDeepSkyObjectContainer? dsoContainer, IExposureData exposureData, IProgress<ApplicationStatus> progress, CancellationToken token) {
+    private async Task ProcessImageData(Subject subject, IExposureData exposureData, IProgress<ApplicationStatus> progress, CancellationToken token) {
         try {
             var imageParams = IsLightSequence() ? new PrepareImageParameters(true, true) : new PrepareImageParameters(null, false);
             var imageData = await exposureData.ToImageData(progress, token);
+            Stamp(imageData.MetaData, subject);
             var prepareTask = imagingMediator.PrepareImage(imageData, imageParams, token);
 
             if (IsLightSequence()) {
                 imageHistoryVM.PopulateStatistics(imageData.MetaData.Image.Id, await imageData.Statistics);
-            }
-
-            if (dsoContainer?.Target is { } target) {
-                imageData.MetaData.Target.Name = target.DeepSkyObject?.NameAsAscii ?? target.TargetName;
-                imageData.MetaData.Target.Coordinates = target.InputCoordinates.Coordinates;
-                imageData.MetaData.Target.PositionAngle = target.PositionAngle;
             }
 
             var root = ItemUtility.GetRootContainer(Parent);
