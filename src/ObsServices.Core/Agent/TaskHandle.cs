@@ -41,7 +41,7 @@ public sealed class TaskHandle {
             return System.Threading.Tasks.Task.CompletedTask;
         }
 
-        var m = new StateMsg(agent.Now());
+        var m = new StateMsg(agent.Now()) { OfTask = true };
         m.Set(Task.Id, Channels.TaskStatus, ObservationStatus.Running.AsString());
         m.Set(Task.Id, Channels.TaskProgress, Math.Clamp(fraction, 0.0, 1.0));
 
@@ -58,7 +58,7 @@ public sealed class TaskHandle {
             return System.Threading.Tasks.Task.CompletedTask;
         }
 
-        var m = new StateMsg(agent.Now());
+        var m = new StateMsg(agent.Now()) { OfTask = true };
         m.Set(Task.Id, Channels.TaskFramesDone, done);
         m.Set(Task.Id, Channels.TaskFramesTotal, total);
         return agent.PublishAsync(m);

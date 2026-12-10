@@ -686,3 +686,45 @@ with exposures under about 2 s on an unchanged target the next task's first mark
   does not consult the registry for it. Run next observation sets `TaskExposure.Slot` per exposure.
 - The registry mark stays for frames other instructions take during a task, and for program-run tasks.
 - Tests: `TaskExposureTests` (Windows only). Not reproduced on a rig; found by reading the code.
+
+## Telemetry's record: hourly blocks and five-minute segments (2026-12-10)
+
+The service keeps telemetry for ever and **the site computer is the record's only writer**: once the service reads
+history from blocks (`TELESCOPE_SERIES_STORE=blocks`), a site whose agent writes none has no history of its channels.
+`ObsServices.Core/Telemetry` ports `observatory/telemetry.py` (the reference; the format is the Rust crate
+`telescope-telemetry`, format "1").
+
+- **`TelemetryRecord`**: every value the agent reports goes into an hour journal on disk
+  (`hours/<from_us>.ndjson`, the Python journal's lines, flushed every beat), so a process that dies loses nothing
+  written and the hour is sealed from it at the next start. Each hour is a **block**, and every five minutes a
+  **segment** of the hour so far; each opens with every channel's value carried in, but only one measured since
+  recording last began (nothing is carried across a gap; the stretches really recorded are `telemetry.covers`). A beat
+  a minute late is a gap (the host slept). Sent by content, `PUT /agent/{site}/telemetry/{blocks|segments}/{sha256}`
+  with the agent token; **a block is kept until the service says `stored`** (asked by `HEAD`, further apart each
+  time), a segment until `received`; a 422 is said and put aside in `refused/`, never sent again; anything else is
+  tried again further apart for as long as it takes.
+- **`TelemetrySpool`**: 512 MiB at most and 256 MiB of the disk left to the frames. When a block does not fit,
+  segments go first, then blocks the service holds, then refused ones, then the oldest blocks not sent, each said as a
+  gap in the record.
+- **`BlockFormat`**: the Parquet file, written by our own few hundred lines for the one fixed schema (one row group,
+  one data page a column, `t_us` DELTA_BINARY_PACKED, zstd 9, no statistics; the same block is always the same
+  bytes). The one dependency is **ZstdSharp.Port 0.8.8** (managed zstd, MIT, pinned exactly; the service reads no
+  other codec), shipped as `ZstdSharp.dll` in the package (`build/Plugin.targets`).
+- **The agent** (`SiteAgent.Record`): every state the publish loop and `PublishAsync` send is recorded at its moment,
+  link or no link, under the part a bound endpoint is (as the service records it); **what is said of a task is not**
+  (`StateMsg.OfTask`: the service records it as its instrument's slot). `RecordSample` records beside the state, never
+  over the socket. `RunAsync` starts the record and closes it (the hour so far as a segment, 5 s to send it). What a
+  person must hear (a block lost, a file refused) is a log line and a site event.
+- **Plugin**: `%LOCALAPPDATA%\NINA\ObsServices\telemetry\<site>-<sha256(url)[..8]>\` (`Plugin.TelemetryDirectory`),
+  **one record a directory for the life of N.I.N.A.**: an agent still closing and the next one share it (starts are
+  counted, only the last close ends the run), where two would write one hour's journal at once.
+- Tests: `TelemetryTests` (the Python tests' cases: an hour, segments, carried values, a stop as a gap, a crash sealed
+  the same way twice, what is not a sample, kept until stored, sent again when the service lost it, retries and a
+  refusal, a full spool, the room frames need, the agent's recording), two of them against the section-7 server (an
+  hour's segments and block taken and stored, a segment of no rows, another site's block refused; with
+  `TELESCOPE_SERIES_STORE=blocks` every sample comes back through the series route, numbers, bools and text). A
+  C#-written block was read by pyarrow with the schema and rows the Python test asks of its own. All 16 pass
+  against section-7.
+- Not yet: the record's state on the options page (blocks waiting, last stored, gaps); a setting for its directory or
+  limits; the record of a host that changes the agent token while a block is on its way (the next try takes the new
+  token).

@@ -50,6 +50,9 @@ public sealed class StateMsg : Up {
 
     public Dictionary<string, Dictionary<string, Value>> State { get; set; } = new();
 
+    /// <summary>What is said of a task (its status, progress, frames): the service's to record, as its instrument's slot, and never written into telemetry's record as a channel of the task's own. Not on the wire.</summary>
+    internal bool OfTask { get; set; }
+
     public StateMsg() {
     }
 
@@ -73,7 +76,7 @@ public sealed class StateMsg : Up {
 
     /// <summary>A task status change as the state write it is.</summary>
     public static StateMsg TaskUpdate(string taskId, ObservationStatus status, double? progress, string? message, double t) {
-        var m = new StateMsg(t);
+        var m = new StateMsg(t) { OfTask = true };
         m.Set(taskId, Channels.TaskStatus, status.AsString());
 
         if (progress is { } p) {

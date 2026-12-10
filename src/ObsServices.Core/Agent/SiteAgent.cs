@@ -4,6 +4,7 @@ using System.Text.Json;
 using ObsServices.Core.Imaging;
 using ObsServices.Core.Logging;
 using ObsServices.Core.Protocol;
+using ObsServices.Core.Telemetry;
 
 namespace ObsServices.Core.Agent;
 
@@ -184,6 +185,19 @@ public abstract class SiteAgent {
 
     /// <summary>The shipper posting <see cref="Logs"/>, while <see cref="RunAsync"/> runs; for status.</summary>
     public LogShipper? LogShipper { get; private set; }
+
+    /// <summary>
+    /// <b>Telemetry's record</b> (<see cref="TelemetryRecord"/>; the site computer is its only writer): every value this agent reports
+    /// is written into it at the moment it is reported, link or no link (what is said of a task excepted: that is the service's to
+    /// record, as its instrument's slot), sealed on disk into hourly blocks and five-minute segments and sent on its own connection to
+    /// <c>/agent/{site}/telemetry/…</c>, a block kept until the service says it is stored. The host gives it one on disk before
+    /// <see cref="RunAsync"/>, which starts it and closes it (the hour so far sent as a segment). Null: no record, and the service,
+    /// once it reads history from blocks, keeps nothing of this agent's channels.
+    /// </summary>
+    public TelemetryRecord? Record { get; set; }
+
+    /// <summary>How long <see cref="RunAsync"/>, as it returns, gives the record to send what it holds; the rest waits on disk.</summary>
+    public TimeSpan RecordCloseTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>How many times an upload is retried through network trouble (5xx, resets, timeouts).</summary>
     public int UploadAttempts { get; set; } = 5;
@@ -383,6 +397,17 @@ public abstract class SiteAgent {
             shipping = LogShipper.RunAsync(ct);
         }
 
+        if (Record is { } record) {
+            // the record is written whatever the socket does, from the first value on
+            record.Say ??= RecordSaid;
+
+            try {
+                record.Start();
+            } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+                Log(Level.Error, $"telemetry: the record cannot be begun ({e.Message}); what is reported now is not kept", e);
+            }
+        }
+
         while (!ct.IsCancellationRequested) {
             using var ws = new ClientWebSocket();
 
@@ -449,6 +474,15 @@ public abstract class SiteAgent {
         try {
             await publisher.ConfigureAwait(false);
         } catch (OperationCanceledException) {
+        }
+
+        if (Record is { } closing) {
+            try {
+                // the hour so far leaves as a segment; what is not sent in time stays on disk for the next run
+                await closing.CloseAsync(RecordCloseTimeout).ConfigureAwait(false);
+            } catch (Exception e) {
+                Log(Level.Warn, $"telemetry: closing the record: {e.Message}", e);
+            }
         }
 
         uploadHttp?.Dispose();
@@ -641,6 +675,7 @@ public abstract class SiteAgent {
                         state.T = Now();
                     }
 
+                    RecordState(state);
                     EnqueueTelemetry(state);
                 }
             } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
@@ -662,7 +697,70 @@ public abstract class SiteAgent {
             state.T = Now();
         }
 
+        RecordState(state);
         return SendAsync(state);
+    }
+
+    /// <summary>
+    /// Record one sample in telemetry's record, <b>not</b> over the socket: <paramref name="channel"/> is
+    /// <c>&lt;entity&gt;.&lt;property&gt;</c>, <paramref name="t"/> the moment (unix seconds; null: now). For values measured faster than
+    /// the state is sent. False when not taken (no record, a number that is not finite, a name the service cannot key, stamped too
+    /// far ahead, or late for an hour already sealed).
+    /// </summary>
+    public bool RecordSample(string channel, Value value, double? t = null) {
+        try {
+            return Record?.Record(channel, t ?? Now(), value) ?? false;
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+            return false;
+        }
+    }
+
+    /// <summary>What a state message says, in the record: under the part an endpoint of this agent is bound to, as the service records it.</summary>
+    private void RecordState(StateMsg state) {
+        if (Record is not { } record || state.OfTask || state.State.Count == 0) {
+            return;
+        }
+
+        try {
+            IReadOnlyDictionary<string, Dictionary<string, Value>> named = state.State;
+
+            if (AgentKey.Length > 0 && state.State.Keys.Any(k => Manifest.BoundTo(AgentKey, k) != null)) {
+                var renamed = new Dictionary<string, Dictionary<string, Value>>();
+
+                foreach (var (key, props) in state.State) {
+                    var entity = Manifest.BoundTo(AgentKey, key)?.Entity is { Length: > 0 } e ? e : key;
+
+                    if (!renamed.TryGetValue(entity, out var into)) {
+                        renamed[entity] = into = new Dictionary<string, Value>();
+                    }
+
+                    foreach (var (p, v) in props) {
+                        into[p] = v;
+                    }
+                }
+
+                named = renamed;
+            }
+
+            record.RecordState(state.T, named);
+        } catch (Exception e) {
+            // recording must never stop the agent reporting
+            Log(Level.Warn, $"telemetry: state not recorded: {e.Message}", e);
+        }
+    }
+
+    /// <summary>What telemetry's record must tell a person (a block lost to a full spool, a file the service refused): a log line, and an event in the site's log.</summary>
+    private void RecordSaid(string level, string message) {
+        var l = level switch {
+            "error" => Level.Error,
+            "warn" => Level.Warn,
+            _ => Level.Info,
+        };
+        Log(l, message);
+
+        if (l != Level.Info) {
+            _ = EventAsync(message, l);
+        }
     }
 
     /// <summary>
@@ -696,6 +794,7 @@ public abstract class SiteAgent {
             m.Set(entityId, property, value);
         }
 
+        RecordState(m);
         return SendAsync(m);
     }
 

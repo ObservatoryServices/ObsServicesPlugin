@@ -30,6 +30,9 @@ public sealed class TelescopeServer : IDisposable {
 
     public int Port { get; }
 
+    /// <summary>The series store, when not the document store's kind (<c>blocks</c>: telemetry's record is the history).</summary>
+    public string? SeriesStore { get; init; }
+
     public string BaseUrl { get; }
 
     public string LogPath { get; }
@@ -73,7 +76,7 @@ public sealed class TelescopeServer : IDisposable {
         psi.ArgumentList.Add("--static-dir");
         psi.ArgumentList.Add(Path.Combine(tmp, "nostatic"));
         psi.Environment["TELESCOPE_STORE"] = store;
-        psi.Environment["TELESCOPE_SERIES_STORE"] = store;
+        psi.Environment["TELESCOPE_SERIES_STORE"] = SeriesStore ?? store;
         psi.Environment["TELESCOPE_DEV_LOGIN"] = "1";
         psi.Environment["TELESCOPE_PORT"] = Port.ToString();
         psi.Environment["TELESCOPE_PUBLIC_URL"] = BaseUrl;

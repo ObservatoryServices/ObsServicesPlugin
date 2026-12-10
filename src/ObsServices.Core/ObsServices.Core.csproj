@@ -14,4 +14,11 @@
   <ItemGroup>
     <InternalsVisibleTo Include="ObsServices.Core.Tests" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Telemetry's record is Parquet compressed with zstd, the one codec the service reads (Telemetry/TelemetryBlock.cs).
+         Reviewed 2026-12-10: a managed port of facebook/zstd, MIT, by Oleg Stepanischev (oleg-st/ZstdSharp), signed package,
+         no dependencies on net8+, no native code, no build scripts; the package Parquet.Net and the MongoDB driver use.
+         Pinned exactly: bump on purpose. -->
+    <PackageReference Include="ZstdSharp.Port" Version="[0.8.8]" />
+  </ItemGroup>
 </Project>

@@ -16,6 +16,7 @@ using ObsServices.Core.Devices;
 using ObsServices.Core.Imaging;
 using ObsServices.Core.Logging;
 using ObsServices.Core.Protocol;
+using ObsServices.Core.Telemetry;
 using ObsServices.Core.Update;
 using ObsServicesPlugin.Nina;
 using ObsServicesPlugin.Sequencer;
@@ -38,6 +39,9 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     private NinaSiteAgent? agent;
     private FrameSpool? spool;
     private LogSpool? logs;
+
+    /// <summary>Telemetry's record of each service and site connected to since N.I.N.A. started, by directory (never two on one).</summary>
+    private readonly Dictionary<string, TelemetryRecord> records = new();
     private NinaLogSink? logSink;
     private Timer? logStatusTimer;
     private ObservatoryAgentOptions? agentOptions;
@@ -431,6 +435,20 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
 
     private static long? CapBytes(double gb) => gb <= 0 ? null : (long)(gb * (1L << 30));
 
+    /// <summary>
+    /// Where telemetry's record is written until the service has it (its hour journals, sealed blocks and segments, what the service
+    /// refused), in N.I.N.A.'s local app data: one directory per service and site.
+    /// </summary>
+    public static string TelemetryDirectory(string serviceUrl, string siteId) =>
+        Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "telemetry", ServiceAndSite(serviceUrl, siteId));
+
+    private static string ServiceAndSite(string serviceUrl, string siteId) {
+        var url = (serviceUrl ?? string.Empty).Trim().TrimEnd('/').ToLowerInvariant();
+        var tag = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(url)))[..8].ToLowerInvariant();
+        var site = new string((siteId ?? string.Empty).Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' ? c : '_').ToArray());
+        return $"{(site.Length == 0 ? "site" : site)}-{tag}";
+    }
+
     // ---- lifecycle ---------------------------------------------------------------------------------
 
     public override Task Initialize() {
@@ -647,6 +665,25 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
                 UploadRateAuto = Settings.UploadRateAuto,
                 Runner = Settings.TasksRunBySequence ? TaskRunner.External : TaskRunner.Agent,
             };
+
+            try {
+                // every value reported, kept on disk until the service says it is stored: the service keeps no history of this
+                // site's channels that it does not get this way. One record a directory for the life of N.I.N.A.: an agent that is
+                // still closing and the next one share it, where two would write one hour's journal at once
+                var directory = TelemetryDirectory(Settings.ServiceUrl, Settings.SiteId);
+
+                lock (gate) {
+                    if (!records.TryGetValue(directory, out var record)) {
+                        records[directory] = record = new TelemetryRecord(Settings.ServiceUrl, Settings.SiteId, Settings.AgentToken, directory);
+                    }
+
+                    record.Token = Settings.AgentToken;
+                    a.Record = record;
+                }
+            } catch (Exception e) {
+                Logger.Error($"[ObsServices] cannot open telemetry's record; this site's history is not kept: {e.Message}");
+                LastMessage = $"telemetry: {e.Message}";
+            }
 
             if (Settings.LearnedUploadRateBps > 0) {
                 a.UploadRate.Reset((long)Settings.LearnedUploadRateBps);
