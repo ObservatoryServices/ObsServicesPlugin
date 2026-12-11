@@ -181,5 +181,10 @@ Outside a task the container never runs, so it is safe anywhere.
 | The cooler cannot be set from the service | N.I.N.A.'s camera driver takes no temperature (`CanSetTemperature`), the camera is not connected, or the plugin is in telemetry-only mode |
 | The cooler reads *on* while N.I.N.A. is warming the camera | the warm-up was started in N.I.N.A.'s camera panel, which a plugin cannot see; one asked for from the service reads *warming* |
 | The dome reads *error* | the shutter driver reports a fault or does not know where the shutter is |
+| An open (or an outlet cycle) shows *unknown* on the service | N.I.N.A. or the computer stopped after taking it and before saying how it went, so whether it happened is not known; the plugin does not do it again on a guess. Look at the site and send it again if it is still wanted |
+| A command shows *superseded*, *stale* or *expired* without anything happening | a later command for the same thing came first, the copy was out of date, or it arrived too late to mean anything; nothing was done, as intended |
+| A task that was running when N.I.N.A. closed shows `cancelled`, "agent stopped" | closing N.I.N.A. (or *Disconnect*) says so of the running and queued tasks while the link is up, and the service ends them there: schedule them again. Only a task whose cancel never reached the service (the link was down) and that the service hands over again is carried on after a restart, taking only the frames the service does not hold |
+| The options page says *DISK NEARLY FULL* and new frames are not shared | the spool's disk is under 2 GB free, so the plugin stops copying frames into its spool (N.I.N.A.'s own files are untouched). Make room on that disk, or move the spool; frames already held leave as the service releases them |
+| Frames stay in the spool long after they were uploaded | the service lets go of a frame only once both of its stores hold it, which can take hours; the plugin keeps every frame until then, over the cap too |
 
 When in doubt, read the night back from the service's log page before opening N.I.N.A.'s files.

@@ -686,3 +686,106 @@ with exposures under about 2 s on an unchanged target the next task's first mark
   does not consult the registry for it. Run next observation sets `TaskExposure.Slot` per exposure.
 - The registry mark stays for frames other instructions take during a task, and for program-run tasks.
 - Tests: `TaskExposureTests` (Windows only). Not reproduced on a rig; found by reading the code.
+
+## Protocol v13: sent again until answered (2026-12-10)
+
+telescope_control's `section-7` (not merged at the time; worktree `../telescope_control-s7`) is at protocol v13, and
+the service keeps no path for older agents: every site gets this plugin with the switch.
+
+- **Acks**: `Ack.Ok` is gone and `Status` is required (`SetStatus` gained `unknown`, `expired`, `stale`; `Seen` for
+  `stale`). `ProtocolJson.Version = 13`.
+- **Commands** carry `Envelope` (`Command.Env`: lane, seq, good_for_ms, age_ms, session, class, safer, earlier).
+  `Agent/Journal.cs` ports `observatory/journal.py` rule for rule (same file format): `Take` before anything is
+  carried out (written first), `Done` with every last word (`SiteAgent.AnswerAsync`), `Release` when the agent stops
+  mid-command. A command's work now runs on the agent's own token, not the session's, so the link dropping does not
+  cut it short; its answer waits in the journal for the next copy.
+- **Tasks**: every copy of `task_assign` is answered with where the task stands (`accepted` queued, `running`, or
+  how it ended); a new one is written begun (`TakeTask`). `task_cancel` is answered with how the task ended; one never
+  had is `cancelled` and written, so a later hand-over is not run. How a task ended replaces the in-memory finished
+  table. The answer and a task's end are one step under the agent's lock (`EndTask`), so a copy is never answered
+  `running` after the task's end. An agent stopping (`StopAsync`, `CancelAllAsync`) leaves tasks begun.
+- **Plugin**: the journal is `%LOCALAPPDATA%\NINA\ObsServices\journal\<site>-<sha256(url)[..8]>.jsonl`
+  (`Plugin.JournalPath`), one per service and site since sessions and lanes mean nothing elsewhere.
+- **Frames**: the service releases a frame once both remote stores hold it (hours). `FrameSpool.Trim` (eviction of
+  uploaded frames over the cap) is gone; the cap is a warning (`OverCap`). A grant for an uploaded frame still held
+  sends it again (`MarkWantedAgain`); a grant that crossed the upload costs one HEAD.
+- **Colour frames**: the service's pixel-hash vectors now include `NAXIS3 = 3` (every plane hashed in file order);
+  `Fits.Parse` takes it (`Planes`, `FirstPlane` for stats and preview). The plugin itself only writes 2-D frames.
+- Tests: `JournalTests` (the Python journal's cases, agent-level repeats, task copies, cancels, restart from disk),
+  `ResendTests` against the section-7 server (first copy of a command, a set, a hand-over and a cancel dropped:
+  each sent again and carried out once), `ProtocolTests.ACommandCarriesAnEnvelopeV13`. 108 pass against section-7.
+- **Telemetry's record** (done the same day, below).
+
+### The switch (2026-12-11): section-7 at 9120034, protocol 13
+
+Fixes from the review of the above, and from the service's overnight burn-in of its Python agent:
+
+- **A journal that cannot be written** (a full disk) no longer refuses everything: what is safe to repeat, and what is
+  `safer` (stop, park, close), is carried out all the same; only a command not safe to repeat is refused (`rejected`,
+  and a copy is told the same). The journal never throws for a write; it tells `Journal.Failed` (logged once a minute).
+- **The frame spool's floor**: `FrameSpool.MinFreeBytes` (2 GB). A frame that would take the spool's disk under it is
+  not spooled and so not shared (`SpoolFullException`), said in the log for each frame, to the service once in ten
+  minutes, and in the options page (*DISK NEARLY FULL*). A frame leaves the site only once both raw stores hold it, and
+  they are new.
+- **Stopping**: `StopAsync` says the running and queued tasks `cancelled` ("agent stopped"), as the Python agent does,
+  and the service ends them there; README and GUIDE no longer say a task carries on after a restart (only one whose
+  cancel never reached the service, and that it hands over again).
+- **Uploads**, checked against the Python agent's fixes (34e53f5): already bounded for the whole site
+  (`UploadConcurrency`), streamed from disk a chunk at a time, a 401 retried with the newest grant's token (the lane's
+  grant is updated in place), and an upload that ends after its frame's release writes nothing back (`MarkUploaded`
+  touches only what the spool still holds, under the lock `Release` takes).
+- **Telemetry sealed from columns** (as 1b1f681 did for the Python agent): an hour is handed over as its channels' own
+  series (`ChannelColumns`), never a row a sample, and written a column at a time. A 720,000-sample hour (20 channels at
+  10 Hz): 42 MB allocated where rows took 271 MB, the same file byte for byte
+  (`TelemetryTests.ABusyHourIsSealedFromItsColumns`, `ABlockOfColumnsIsTheSameBytesAsItsRows`). Rows are still written
+  as before.
+- **One journal a file** for the life of N.I.N.A. (`Plugin.journals`, as `records`): an agent still finishing a command
+  and the next share it.
+- `ImageTests.ACoolerIsSetBesideARunningTask` aims at the meridian (it depended on where Vega was).
+- 119 of 119 core tests pass against the switch build (`telescope-server-20261211d`, `/api/health` build 9120034).
+
+Left for soon after: no fsync while holding the agent's `gate`; the `earlier` rule only when the journal was wiped or
+failed to load (with the Python agent); answering hand-overs for instruments the plugin does not drive (re-sent every
+2 s); a corrupt journal set aside, starting `lost: true`.
+
+## Telemetry's record: hourly blocks and five-minute segments (2026-12-10)
+
+The service keeps telemetry for ever and **the site computer is the record's only writer**: once the service reads
+history from blocks (`TELESCOPE_SERIES_STORE=blocks`), a site whose agent writes none has no history of its channels.
+`ObsServices.Core/Telemetry` ports `observatory/telemetry.py` (the reference; the format is the Rust crate
+`telescope-telemetry`, format "1").
+
+- **`TelemetryRecord`**: every value the agent reports goes into an hour journal on disk
+  (`hours/<from_us>.ndjson`, the Python journal's lines, flushed every beat), so a process that dies loses nothing
+  written and the hour is sealed from it at the next start. Each hour is a **block**, and every five minutes a
+  **segment** of the hour so far; each opens with every channel's value carried in, but only one measured since
+  recording last began (nothing is carried across a gap; the stretches really recorded are `telemetry.covers`). A beat
+  a minute late is a gap (the host slept). Sent by content, `PUT /agent/{site}/telemetry/{blocks|segments}/{sha256}`
+  with the agent token; **a block is kept until the service says `stored`** (asked by `HEAD`, further apart each
+  time), a segment until `received`; a 422 is said and put aside in `refused/`, never sent again; anything else is
+  tried again further apart for as long as it takes.
+- **`TelemetrySpool`**: 512 MiB at most and 256 MiB of the disk left to the frames. When a block does not fit,
+  segments go first, then blocks the service holds, then refused ones, then the oldest blocks not sent, each said as a
+  gap in the record.
+- **`BlockFormat`**: the Parquet file, written by our own few hundred lines for the one fixed schema (one row group,
+  one data page a column, `t_us` DELTA_BINARY_PACKED, zstd 9, no statistics; the same block is always the same
+  bytes). The one dependency is **ZstdSharp.Port 0.8.8** (managed zstd, MIT, pinned exactly; the service reads no
+  other codec), shipped as `ZstdSharp.dll` in the package (`build/Plugin.targets`).
+- **The agent** (`SiteAgent.Record`): every state the publish loop and `PublishAsync` send is recorded at its moment,
+  link or no link, under the part a bound endpoint is (as the service records it); **what is said of a task is not**
+  (`StateMsg.OfTask`: the service records it as its instrument's slot). `RecordSample` records beside the state, never
+  over the socket. `RunAsync` starts the record and closes it (the hour so far as a segment, 5 s to send it). What a
+  person must hear (a block lost, a file refused) is a log line and a site event.
+- **Plugin**: `%LOCALAPPDATA%\NINA\ObsServices\telemetry\<site>-<sha256(url)[..8]>\` (`Plugin.TelemetryDirectory`),
+  **one record a directory for the life of N.I.N.A.**: an agent still closing and the next one share it (starts are
+  counted, only the last close ends the run), where two would write one hour's journal at once.
+- Tests: `TelemetryTests` (the Python tests' cases: an hour, segments, carried values, a stop as a gap, a crash sealed
+  the same way twice, what is not a sample, kept until stored, sent again when the service lost it, retries and a
+  refusal, a full spool, the room frames need, the agent's recording), two of them against the section-7 server (an
+  hour's segments and block taken and stored, a segment of no rows, another site's block refused; with
+  `TELESCOPE_SERIES_STORE=blocks` every sample comes back through the series route, numbers, bools and text). A
+  C#-written block was read by pyarrow with the schema and rows the Python test asks of its own. All 16 pass
+  against section-7.
+- Not yet: the record's state on the options page (blocks waiting, last stored, gaps); a setting for its directory or
+  limits; the record of a host that changes the agent token while a block is on its way (the next try takes the new
+  token).

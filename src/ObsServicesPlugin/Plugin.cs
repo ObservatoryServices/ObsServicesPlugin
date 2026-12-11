@@ -16,6 +16,7 @@ using ObsServices.Core.Devices;
 using ObsServices.Core.Imaging;
 using ObsServices.Core.Logging;
 using ObsServices.Core.Protocol;
+using ObsServices.Core.Telemetry;
 using ObsServices.Core.Update;
 using ObsServicesPlugin.Nina;
 using ObsServicesPlugin.Sequencer;
@@ -38,6 +39,10 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     private NinaSiteAgent? agent;
     private FrameSpool? spool;
     private LogSpool? logs;
+
+    /// <summary>Telemetry's record of each service and site connected to since N.I.N.A. started, by directory (never two on one).</summary>
+    private readonly Dictionary<string, TelemetryRecord> records = new();
+    private readonly Dictionary<string, Journal> journals = new();
     private NinaLogSink? logSink;
     private Timer? logStatusTimer;
     private ObservatoryAgentOptions? agentOptions;
@@ -303,11 +308,11 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
             lock (gate) {
                 if (spool != null) {
                     spool.MaxBytes = CapBytes(value);
-                    spool.Trim();
                 }
             }
 
             Raise();
+            Raise(nameof(SpoolStatus));
         }
     }
 
@@ -385,6 +390,19 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
 
             var pending = s.Pending;
             var waiting = pending.Count == 0 ? "nothing waiting for upload" : $"{pending.Count} frame(s), {pending.Sum(e => e.Bytes) / 1048576.0:0.#} MB waiting for upload";
+            var held = s.Count - pending.Count;
+
+            if (held > 0) {
+                waiting += $"; {held} sent and kept until the service has them stored";
+            }
+
+            if (s.OverCap) {
+                waiting += $"; over the cap ({s.OwnedBytes / 1073741824.0:0.#} GB): nothing is dropped, make room or wait for the service";
+            }
+
+            if (s.BelowFloor) {
+                waiting = $"DISK NEARLY FULL ({(s.FreeBytes() ?? 0) / 1073741824.0:0.#} GB free, floor {s.MinFreeBytes / 1073741824.0:0.#} GB): new frames are NOT being shared; {waiting}";
+            }
             var queue = frameSource.Queued > 0 ? $", {frameSource.Queued} being prepared" : string.Empty;
             var error = frameSource.LastError == null ? string.Empty : $" — last error: {frameSource.LastError}";
             NinaSiteAgent? a;
@@ -430,6 +448,27 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         string.IsNullOrWhiteSpace(setting) ? Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "spool") : Environment.ExpandEnvironmentVariables(setting);
 
     private static long? CapBytes(double gb) => gb <= 0 ? null : (long)(gb * (1L << 30));
+
+    /// <summary>
+    /// The agent's journal of commands and tasks (protocol v13), in N.I.N.A.'s local app data: one file per service and
+    /// site, since the service's sessions and lanes are numbered for one agent connection and mean nothing elsewhere.
+    /// </summary>
+    public static string JournalPath(string serviceUrl, string siteId) =>
+        Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "journal", $"{ServiceAndSite(serviceUrl, siteId)}.jsonl");
+
+    /// <summary>
+    /// Where telemetry's record is written until the service has it (its hour journals, sealed blocks and segments, what the service
+    /// refused), in N.I.N.A.'s local app data: one directory per service and site, like the journal.
+    /// </summary>
+    public static string TelemetryDirectory(string serviceUrl, string siteId) =>
+        Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "telemetry", ServiceAndSite(serviceUrl, siteId));
+
+    private static string ServiceAndSite(string serviceUrl, string siteId) {
+        var url = (serviceUrl ?? string.Empty).Trim().TrimEnd('/').ToLowerInvariant();
+        var tag = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(url)))[..8].ToLowerInvariant();
+        var site = new string((siteId ?? string.Empty).Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' ? c : '_').ToArray());
+        return $"{(site.Length == 0 ? "site" : site)}-{tag}";
+    }
 
     // ---- lifecycle ---------------------------------------------------------------------------------
 
@@ -647,6 +686,43 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
                 UploadRateAuto = Settings.UploadRateAuto,
                 Runner = Settings.TasksRunBySequence ? TaskRunner.External : TaskRunner.Agent,
             };
+
+            try {
+                // written before each command and task is carried out: a copy sent again after a restart is never carried out twice.
+                // One journal a file for the life of N.I.N.A., like the records: an agent still finishing a command and the next
+                // one share it, where two would each keep half of what was carried out
+                var path = JournalPath(Settings.ServiceUrl, Settings.SiteId);
+
+                lock (gate) {
+                    if (!journals.TryGetValue(path, out var journal)) {
+                        journals[path] = journal = new Journal(path);
+                    }
+
+                    a.Journal = journal;
+                }
+            } catch (Exception e) {
+                Logger.Error($"[ObsServices] cannot open the agent's journal; commands are kept in memory only: {e.Message}");
+                LastMessage = $"journal: {e.Message}";
+            }
+
+            try {
+                // every value reported, kept on disk until the service says it is stored: the service keeps no history of this
+                // site's channels that it does not get this way. One record a directory for the life of N.I.N.A.: an agent that is
+                // still closing and the next one share it, where two would write one hour's journal at once
+                var directory = TelemetryDirectory(Settings.ServiceUrl, Settings.SiteId);
+
+                lock (gate) {
+                    if (!records.TryGetValue(directory, out var record)) {
+                        records[directory] = record = new TelemetryRecord(Settings.ServiceUrl, Settings.SiteId, Settings.AgentToken, directory);
+                    }
+
+                    record.Token = Settings.AgentToken;
+                    a.Record = record;
+                }
+            } catch (Exception e) {
+                Logger.Error($"[ObsServices] cannot open telemetry's record; this site's history is not kept: {e.Message}");
+                LastMessage = $"telemetry: {e.Message}";
+            }
 
             if (Settings.LearnedUploadRateBps > 0) {
                 a.UploadRate.Reset((long)Settings.LearnedUploadRateBps);

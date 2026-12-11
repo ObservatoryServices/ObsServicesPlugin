@@ -21,6 +21,8 @@
     <PluginPackageFile Include="$(TargetDir)$(TargetName).pdb" Destination="$(TargetName).pdb" />
     <PluginPackageFile Include="$(TargetDir)ObsServices.Core.dll" Destination="ObsServices.Core.dll" />
     <PluginPackageFile Include="$(TargetDir)ObsServices.Core.pdb" Destination="ObsServices.Core.pdb" />
+    <!-- telemetry's record is zstd-compressed Parquet (ObsServices.Core's one package dependency) -->
+    <PluginPackageFile Include="$(TargetDir)ZstdSharp.dll" Destination="ZstdSharp.dll" />
     <PluginPackageFile Include="$(PluginRoot)/LICENSE.txt" Destination="LICENSE.txt" />
   </ItemGroup>
   <!-- Stamp the assembly with the commit it was built from: AssemblyMetadata GitCommit / GitBranch / GitDate / GitDirty

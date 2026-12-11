@@ -145,12 +145,16 @@ service: its pixel hash (SHA-256 of the pixels as 32-bit floats, the same name t
 dimensions, kind, exposure, filter, gain, offset, binning, sensor temperature, the FITS header, N.I.N.A.'s
 statistics and star count, and a small PNG preview. Never the pixels: the service **grants** uploads when it wants
 a frame, and the plugin moves it over HTTP in resumable 8 MiB chunks, two at a time, retrying through network
-trouble and resuming at the committed offset after a restart. Once the service holds the frame it **releases** it
-and the plugin drops its copy. Lights are shared by default; calibration frames and snapshots have their own
+trouble and resuming at the committed offset after a restart. The service **releases** a frame once it holds it in
+both of its remote stores, which can be hours after the upload, and only then does the plugin drop its copy;
+**uploaded is not released**. A grant for a frame the plugin already sent (a store lost it) is answered by sending
+it again. Lights are shared by default; calibration frames and snapshots have their own
 switches. The plugin writes its own plain FITS copy into a **spool** folder (default
 `%LOCALAPPDATA%\NINA\ObsServices\spool`) with N.I.N.A.'s FITS writer, so the user's XISF, TIFF or compressed output
-is untouched and irrelevant; the spool is capped (20 GB by default; only frames the service already received are
-evicted) and survives restarts. Each frame's announcement is kept next to its file, and after every reconnect, and
+is untouched and irrelevant; the spool survives restarts, and its cap (20 GB by default) is a warning in the options
+page, never a reason to drop a frame. Its **floor** is not: with under 2 GB free on the spool's disk the plugin stops
+copying new frames into the spool (so they are not shared) and says so loudly, in the options page, N.I.N.A.'s log
+and the service's events, leaving the disk to N.I.N.A.'s own files and to telemetry. Each frame's announcement is kept next to its file, and after every reconnect, and
 every ten minutes while connected, the agent sends its inventory and **announces again** every held frame with no
 upload under way: the service grants or releases each, and a frame it never heard of (the announcement lost with
 the link, or sitting in the outbox when N.I.N.A. restarted) becomes known then. A spool from before announcements
@@ -213,6 +217,36 @@ open it: the service poses the twin from the state, so the old "roof open joint"
 `state` to `open` or `closed` moves it, a set of the bearing turns a dome (and stops it following), and a set of
 `following` starts or stops it; each is declared writable only where N.I.N.A.'s driver says it can
 (`CanSetShutter`, `CanSetAzimuth`, following). The telemetry-only switch refuses every set as before.
+
+## Sent again until answered: the journal (protocol v13)
+
+The service sends **every command and set again until the agent answers it**, and **every hand-over and cancel of a
+task again until the agent says something of the task**. Each command carries an envelope: what it sets (its lane),
+its number in that lane, how much longer it means anything, the service's session, whether it is safe to repeat and
+whether it makes things safer. The plugin keeps a **journal** on disk
+(`%LOCALAPPDATA%\NINA\ObsServices\journal\<site>-<service>.jsonl`), written before anything is carried out:
+
+- a copy of a command it has answered is told the same answer and is **never carried out twice**; one still under
+  way is told `accepted`;
+- of two commands for the same thing the later wins: an earlier one that arrives after it is `superseded`;
+- a copy that is out of date (a session that is over, numbered too far on) is `stale`, and one with no time left is
+  `expired`; stop, park and close are never dropped this way;
+- a command that is **not safe to repeat** (open the enclosure, cycle an outlet) that was begun when N.I.N.A. or
+  the computer stopped, or that the service says it sent before to a session that is over and the journal does not
+  know, is answered **`unknown`** and not carried out: a person decides. Close, stop, park and plain values are
+  carried out again;
+- **every copy of a hand-over is answered** with where the task stands (`accepted` while queued, `running`, or how it
+  ended), and a task is run once however often it comes; one that ended is told how it ended, also after a restart;
+- a **cancel** is answered with how the task ended; a cancel of a task the plugin never had is answered `cancelled`
+  and remembered, so a hand-over that arrives after it is not run;
+- when N.I.N.A. closes, or on *Disconnect*, the running task and the queued ones are said **`cancelled`
+  ("agent stopped")** while the link is still up, and the service takes that as their end: they are not carried on
+  after a restart (schedule them again). The journal keeps them as begun, not ended, so a task the service never
+  heard that of (the link was already down) and hands over again is carried on, taking only the frames the service
+  does not hold.
+
+A command's work is not cut short by the link dropping: it finishes, and its answer is in the journal for the copy
+the service sends in the next session. The journal keeps the last 10,000 commands and tasks.
 
 ## Commands, slow sets and the camera's cooler
 
@@ -342,9 +376,9 @@ messages per session spends them on what matters. A task the service hands over 
 message, replaced rather than appended. A
 message the socket does not accept within 15 s means the link is stalled (the service stopped reading, or the uplink
 is choked): the socket is abandoned and the message kept for the next session. Running tasks continue locally and
-report their outcome on reconnect; the agent remembers the last 500 outcomes, so a task the service hands over
-again because its report was lost is answered with the stored result, never run twice. Disconnecting in the plugin
-stops gracefully: tasks are cancelled as "agent stopped" and those statuses leave before the socket is dropped.
+report their outcome on reconnect; how each task ended is in the journal (see above), so a task the service hands
+over again because its report was lost is answered with how it ended, never run twice. Disconnecting in the plugin
+stops gracefully: tasks are said "agent stopped" before the socket is dropped, and stay begun in the journal.
 
 ## Develop on Linux
 
@@ -360,6 +394,9 @@ scripts/build.sh shell        # a shell with the repo at /src
 The integration test looks for `../telescope_control/target/debug/telescope-server` and `../telescope_control/library`
 (override with `TELESCOPE_CONTROL`, or `TELESCOPE_SERVER_BIN` / `TELESCOPE_LIBRARY` inside the container) and skips
 with a reason when they are missing. Build the server once with `cargo build -p telescope-server` in that checkout.
+The tests start their own server on a free port with in-memory stores; never point them at a live service. Protocol
+v13 lives on telescope_control's `section-7` branch until it is merged:
+`TELESCOPE_CONTROL=../telescope_control-s7 scripts/build.sh test`.
 The N.I.N.A.-hosted tests under `tests/ObsServicesPlugin.Tests` compile here but only run on Windows.
 
 ## Develop on Windows
