@@ -30,8 +30,8 @@ tests/ObsServicesPlugin.Tests N.I.N.A.-hosted tests; need the Windows desktop ru
 
 ## How it fits together
 
-1. In N.I.N.A., Options > Plugins > this plugin: enter the service URL, the site id and an agent token from the
-   site's *Agent tokens* window, then Connect (or tick *Connect when N.I.N.A. starts*). Settings are per profile.
+1. In N.I.N.A., Options > Plugins > this plugin: enter the service URL (one address, or several separated by commas),
+   the site id and an agent token from the site's *Agent tokens* window, then Connect (or tick *Connect when N.I.N.A. starts*). Settings are per profile.
    The plugin starts in **telemetry only** mode: the service sees the rig but tasks come back as `skipped` and
    commands are refused in their ack. Untick it to allow remote observations and commands; the switch is live.
 2. The plugin opens the agent socket and tells the service what N.I.N.A. reaches: one **endpoint** for each device
@@ -240,6 +240,31 @@ whether it makes things safer. The plugin keeps a **journal** on disk
 A command's work is not cut short by the link dropping: it finishes, and its answer is in the journal for the copy
 the service sends in the next session. The journal keeps the last 10,000 commands and tasks.
 
+## Any of several nodes (protocol v14)
+
+The service may run on several machines (nodes), and the plugin reaches whichever serves the site:
+
+- the **Service URL** holds one address or several, separated by commas, each an origin (`https://host[:port]`, no
+  path). The service's `welcome` names the node reached (shown in the status line, *via …*) and gives the addresses to
+  use for the site, in order. The plugin keeps that list on disk
+  (`%LOCALAPPDATA%\NINA\ObsServices\nodes\<site>-<service>.json`) and connects through it, then through its own;
+- it **takes an address from the service only when its host is one of the Service URL's hosts, or under one**
+  (`n1.observatory.services` under `observatory.services`), never `http` where it was given `https`; an IP address has
+  nothing under it. Anything else is said once in the log and dropped, so a list can send the plugin nowhere else;
+- a node standing by answers **`go_to`** and closes: the plugin tries those addresses next. After four in a row with
+  no welcome it waits as if every address had failed;
+- it **stays where it is**: it moves only when the connection fails or it is sent on, never back by itself;
+- the service says something at least every second (`beat`), and **four seconds with nothing is a dead connection**,
+  whatever the socket says (a node that hangs never closes its sockets): the next address is tried at once. Arrival is
+  counted where frames are read, apart from handling them, so a slow handler (binding the hardware) is never taken for
+  silence. A service before v14 sends no beat and names no node; with one, the old keep-alive is what notices it gone;
+- nothing but the `hello` goes to a node before its welcome: state, telemetry and the backlog only once welcomed;
+- **a grant is good only while its connection lasts**: uploads under it stop with it, and the next node grants
+  again (after the inventory and the frames announced again); an upload resumes from the offset that node's `HEAD` says;
+- **telemetry's record and the log lines go to the node the plugin is connected to**. A request that makes no
+  progress for 20 s is given up and sent again. The hour's five-minute segments are kept until the hour's block is
+  written, and after every connection each one is asked about (`HEAD`) and sent to a node that lacks it.
+
 ## Commands, slow sets and the camera's cooler
 
 The service keeps a **record of every command** (stop, park, unpark, open roof, close roof, safe) and gives up on one
@@ -355,9 +380,11 @@ that the manifest does not list into N.I.N.A.'s deletion area, so a dependency a
 
 ## When the service is unreachable
 
-The agent retries forever: a failed or dropped connection is retried after 1 s, doubling to a cap of 60 s, and a
-successful connect resets the pause. A handshake that stalls is abandoned after 15 s; an unanswered WebSocket ping
-closes a half-open connection after 30 s. The reason for the last failure, including the HTTP status of a refused
+The agent retries forever: a connection that fails or drops is followed at once by the next address (see *Any of
+several nodes* above), and only when every address has failed does it wait, 1 s doubling to a cap of 60 s (jittered,
+so a fleet cut off together does not come back in step); a welcome resets the pause. Connecting and the handshake get
+5 s; four seconds with nothing from a service that beats is a dead connection, and an unanswered WebSocket ping closes
+a half-open connection after 30 s. The reason for the last failure, including the HTTP status of a refused
 token, is in the plugin's status line and N.I.N.A.'s log, which also records every session's open and close with
 its duration and reason. Nothing that publishes ever waits on the socket: messages go into an outbox that a sender
 drains, so state keeps being sampled once a second through an outage **or a stalled link**, and up to 20,000
@@ -386,9 +413,11 @@ scripts/build.sh shell        # a shell with the repo at /src
 The integration test looks for `../telescope_control/target/debug/telescope-server` and `../telescope_control/library`
 (override with `TELESCOPE_CONTROL`, or `TELESCOPE_SERVER_BIN` / `TELESCOPE_LIBRARY` inside the container) and skips
 with a reason when they are missing. Build the server once with `cargo build -p telescope-server` in that checkout.
-The tests start their own server on a free port with in-memory stores; never point them at a live service. Protocol
-v13 lives on telescope_control's `section-7` branch until it is merged:
-`TELESCOPE_CONTROL=../telescope_control-s7 scripts/build.sh test`.
+The tests start their own servers on free ports with their own stores; never point them at a live service. Protocol
+v14 lives on telescope_control's `section-7` branch until it is merged:
+`TELESCOPE_CONTROL=../telescope_control-s7 scripts/build.sh test`. `NodesTests` runs three servers on one sqlite store
+(one standing by with `TELESCOPE_AGENTS_GO_TO`, two serving with `TELESCOPE_NODE` and `TELESCOPE_NODE_URLS`) and
+freezes one with SIGSTOP, as the service's `python/tests/test_nodes.py` does.
 The N.I.N.A.-hosted tests under `tests/ObsServicesPlugin.Tests` compile here but only run on Windows.
 
 ## Develop on Windows

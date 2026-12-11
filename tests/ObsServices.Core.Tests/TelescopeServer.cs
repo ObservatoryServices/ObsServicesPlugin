@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 
 namespace ObsServices.Core.Tests;
 
@@ -17,16 +18,27 @@ public sealed class TelescopeServer : IDisposable {
     private readonly string store;
     private Process? process;
 
-    public TelescopeServer(string bin, string library, bool persistent) {
+    public TelescopeServer(string bin, string library, bool persistent) : this(bin, library, persistent ? null : "memory:", null) {
+    }
+
+    /// <summary>
+    /// A server on <paramref name="port"/> (null: a free one) with the document store <paramref name="sharedStore"/> (null: sqlite of
+    /// its own). Servers given one <c>sqlite:</c> store share what is stored, as nodes of one service do (each reads the sites once,
+    /// when it starts).
+    /// </summary>
+    public TelescopeServer(string bin, string library, string? sharedStore, int? port) {
         this.bin = bin;
         this.library = library;
         tmp = Path.Combine(Path.GetTempPath(), "obsservices-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tmp);
-        Port = FreePort();
+        Port = port ?? FreePort();
         BaseUrl = $"http://127.0.0.1:{Port}";
         LogPath = Path.Combine(tmp, "server.log");
-        store = persistent ? "sqlite:" + Path.Combine(tmp, "telescope.db") : "memory:";
+        store = sharedStore ?? "sqlite:" + Path.Combine(tmp, "telescope.db");
     }
+
+    /// <summary>Settings of its own (<c>TELESCOPE_NODE</c>, <c>TELESCOPE_NODE_URLS</c>, <c>TELESCOPE_AGENTS_GO_TO</c> …).</summary>
+    public Dictionary<string, string> Settings { get; } = new();
 
     public int Port { get; }
 
@@ -90,6 +102,10 @@ public sealed class TelescopeServer : IDisposable {
         psi.Environment["RUST_LOG"] = "warn";
         psi.Environment.Remove("TELESCOPE_BIND");
 
+        foreach (var (k, v) in Settings) {
+            psi.Environment[k] = v;
+        }
+
         var log = new StreamWriter(LogPath, append: true) { AutoFlush = true };
         process = Process.Start(psi) ?? throw new InvalidOperationException("could not start telescope-server");
         process.OutputDataReceived += (_, e) => { if (e.Data != null) lock (log) log.WriteLine(e.Data); };
@@ -122,6 +138,21 @@ public sealed class TelescopeServer : IDisposable {
             await Task.Delay(300);
         }
     }
+
+    /// <summary>Freeze the process (SIGSTOP): its sockets stay open and nothing comes from them, as from a node that hangs. Linux only.</summary>
+    public void Freeze() => Signal(19);
+
+    /// <summary>Let a frozen process go on (SIGCONT).</summary>
+    public void Thaw() => Signal(18);
+
+    private void Signal(int signal) {
+        if (process is { HasExited: false } p && kill(p.Id, signal) != 0) {
+            throw new InvalidOperationException($"signal {signal} to {p.Id}: errno {Marshal.GetLastPInvokeError()}");
+        }
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int kill(int pid, int sig);
 
     /// <summary>Kill the process outright, as a crash or a power cut would.</summary>
     public void Kill() {
@@ -162,7 +193,7 @@ public sealed class TelescopeServer : IDisposable {
         return null;
     }
 
-    private static int FreePort() {
+    internal static int FreePort() {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;

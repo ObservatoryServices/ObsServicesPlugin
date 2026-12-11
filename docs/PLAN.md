@@ -748,6 +748,37 @@ Left for soon after: no fsync while holding the agent's `gate`; the `earlier` ru
 failed to load (with the Python agent); answering hand-overs for instruments the plugin does not drive (re-sent every
 2 s); a corrupt journal set aside, starting `lost: true`.
 
+### Protocol 14 (2026-12-11): agents that reach any node
+
+section-7 at d857dcd; section A of the service's `docs/concepts/no-primary.md`, following its Python agent (`_run_loop`,
+`_round`, `_attempt`, `_session`, `accepted_address`).
+
+- **Wire**: `ProtocolJson.Version` 14; `welcome.node` (null from a service before v14) and `welcome.nodes`; `beat`;
+  `go_to {nodes}`. `hello` was already the first message.
+- **Addresses** (`Protocol/NodeAddress.cs`): `Origin` (an origin or nothing), `Accepted` (at or under a configured host,
+  never http for https, nothing under an IP), `Parse` (the setting: one address or several). `SiteAgent.Addresses`,
+  `Nodes`, `Node`, `NodesFile` (written beside and moved into place); `BaseUrl` is where the agent is.
+- **Rounds** (`SiteAgent.RunLoopAsync`, `Round`, `AttemptAsync`, `SessionAsync`): the first starts where the agent is, a
+  later one after it; go_to addresses first; served-then-lost goes on at once; only a round that wholly failed waits
+  (1 s doubling to 60 s, jittered; a refused token at every address waits the longest). More than `GoToMost` (4) go_tos
+  in a row with no welcome waits as a failed round does, as the Python agent does.
+- **Silence** (`SilenceTimeout` 4 s, `ConnectTimeout` 5 s): frames are read by their own loop (`ReadAsync`) into an
+  inbox the session handles in order, arrival noted before handling; a watchdog aborts the socket. Held to before the
+  welcome always, after it only once the service is seen to beat (its welcome names a node, or a beat came), so the
+  plugin also stays connected to a v13 service, which sends no beat (it accepts a v14 hello and notes the difference).
+- **After the welcome only**: endpoints, then the outbox (backlog included); the grant scope opens. A grant's uploads
+  stop with their connection (`DropGrants`: a token per connection, `inFlight` remembers which), grants not begun are
+  let go, and one still stopping is taken up under the next connection's grant once it has.
+- **HTTP follows the node**: `TelemetryRecord.Moved` and `LogShipper.Moved`; requests are given up after 20 s with no
+  progress (`Protocol/Stall.cs`), not after a total. **Segments are kept until their hour's block** (`held`) and, after
+  a move, asked about by `HEAD` and `PUT` where missing.
+- **Plugin**: the Service URL may list several addresses; the journal, record and nodes file are named by the first, so
+  adding addresses keeps them. The status line names the node.
+- Tests: `NodesTests` (the rules; three servers on one sqlite store, a standby sending the agent on, the serving node
+  frozen with SIGSTOP and the agent on the next 4.5 s later, a park through it, staying put when the first thaws, a new
+  agent going by the kept list; a slow manifest handler not taken for silence), `TelemetryTests` (segments kept; offered
+  again after a move; a stalled request given up and sent where the agent is).
+
 ## Telemetry's record: hourly blocks and five-minute segments (2026-12-10)
 
 The service keeps telemetry for ever and **the site computer is the record's only writer**: once the service reads

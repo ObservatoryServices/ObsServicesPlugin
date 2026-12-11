@@ -41,7 +41,7 @@ public class ProtocolTests {
         var root = doc.RootElement;
 
         Assert.That(root.GetProperty("type").GetString(), Is.EqualTo("hello"));
-        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(13));
+        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(14));
         Assert.That(root.GetProperty("entities")[0].GetProperty("kind").GetString(), Is.EqualTo("device"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("type").GetString(), Is.EqualTo("number"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("unit").GetString(), Is.EqualTo("C"));
@@ -200,7 +200,7 @@ public class ProtocolTests {
 
         var minimal = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"x","ra_deg":0,"dec_deg":0},"program":{"id":"p","format":"python.script"}}""");
         Assert.That((minimal.Task.Program!.Revision, minimal.Task.Program.Sha256, minimal.Task.Program.Body), Is.EqualTo((0L, "", (string?)null)));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(14));
     }
 
     [Test]
@@ -227,7 +227,7 @@ public class ProtocolTests {
         Assert.That(Images.IsHash(new string('A', 64)), Is.False, "lowercase only");
         Assert.That(ImageKindExtensions.ParseImageKind("DARKFLAT"), Is.EqualTo(ImageKind.Dark));
         Assert.That(ImageKindExtensions.ParseImageKind("SNAPSHOT"), Is.EqualTo(ImageKind.Other));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(14));
     }
 
     [Test]
@@ -298,7 +298,7 @@ public class ProtocolTests {
         Assert.That(Logs.Covers("plugin", "plugin.camera"), Is.True);
         Assert.That(Logs.Covers("plugin", "plugins"), Is.False);
         Assert.That(Logs.Capability, Is.EqualTo("logs"));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(14));
     }
 
     [Test]
@@ -349,7 +349,7 @@ public class ProtocolTests {
         Assert.That((p["binning"], p["roi"]), Is.EqualTo(("2", "100,50,800,600")));
         assign.Task.Sequence[1].Binning = 4;
         Assert.That(TaskPlan.ParametersOf(assign.Task).ContainsKey("binning"), Is.False, "two modes in one task: no single answer");
-        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(14));
     }
 
     /// <summary>v10: the manifest names the site's enclosures, each with the joints that open it and, for a dome, its bearing property.</summary>
@@ -366,7 +366,7 @@ public class ProtocolTests {
         Assert.That(Channels.RoofStates, Is.EqualTo(new[] { "closed", "opening", "open", "closing", "error" }));
         Assert.That((Channels.EnclosureSlewing, Channels.EnclosureFollowing, Channels.EnclosureAtPark, Channels.EnclosureAtHome), Is.EqualTo(("slewing", "following", "at_park", "at_home")));
         Assert.That(ObservatoryAgent.RoofStateOf(RoofActivity.Unknown), Is.EqualTo("error"), "not knowing is not closed");
-        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(14));
     }
 
     /// <summary>v11: the manifest lists every outlet of every power switch with what the site says it feeds.</summary>

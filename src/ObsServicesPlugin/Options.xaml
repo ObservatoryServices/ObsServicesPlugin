@@ -213,7 +213,7 @@
                 <TextBlock Grid.Row="0" Grid.ColumnSpan="2" FontWeight="Bold" Margin="0,0,0,6" Text="Connection" />
 
                 <TextBlock Grid.Row="1" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Service URL" />
-                <TextBox Grid.Row="1" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding ServiceUrl, UpdateSourceTrigger=LostFocus}" ToolTip="Where the observatory service runs, e.g. https://observatory.services" />
+                <TextBox Grid.Row="1" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding ServiceUrl, UpdateSourceTrigger=LostFocus}" ToolTip="Where the observatory service runs, e.g. https://observatory.services. Several addresses may be given, separated by commas; the service also gives the plugin its own list of addresses for the site, which it keeps (only addresses at or under these are taken)" />
 
                 <TextBlock Grid.Row="2" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Site id" />
                 <TextBox Grid.Row="2" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Text="{Binding SiteId, UpdateSourceTrigger=LostFocus}" ToolTip="The site this N.I.N.A. runs, as in the site's URL" />

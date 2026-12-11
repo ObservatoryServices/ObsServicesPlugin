@@ -20,7 +20,8 @@ The rest of this guide is about the second way.
 
 Options › Plugins › Telescope Control.
 
-1. **Connection**: service URL, site id, agent token (minted on the site's *Agent tokens* page). Connect.
+1. **Connection**: service URL (one address, or several separated by commas), site id, agent token (minted on the
+   site's *Agent tokens* page). Connect.
 2. **Hardware**: on the service, open the site's *Hardware* window and bind each part (mount, camera, filter
    wheel, focuser, enclosure, power switch, sequencer) to the device N.I.N.A. lists for it. For the wheel, name
    the slots as the site calls its filters, in the wheel's order. Nothing is driven until this is done; the
@@ -185,6 +186,10 @@ Outside a task the container never runs, so it is safe anywhere.
 | A command shows *superseded*, *stale* or *expired* without anything happening | a later command for the same thing came first, the copy was out of date, or it arrived too late to mean anything; nothing was done, as intended |
 | A task that was running when N.I.N.A. closed shows `cancelled`, "agent stopped" | closing N.I.N.A. (or *Disconnect*) says so of the running and queued tasks while the link is up, and the service ends them there: schedule them again. Only a task whose cancel never reached the service (the link was down) and that the service hands over again is carried on after a restart, taking only the frames the service does not hold |
 | The options page says *DISK NEARLY FULL* and new frames are not shared | the spool's disk is under 2 GB free, so the plugin stops copying frames into its spool (N.I.N.A.'s own files are untouched). Make room on that disk, or move the spool; frames already held leave as the service releases them |
+| N.I.N.A.'s log says *sent on to …* | a node standing by sent the plugin to the node that serves the site: normal, and it connects there at once |
+| N.I.N.A.'s log says *nothing from the service for 4.0s; taken as gone* | the node stopped answering (it hung, or the network between dropped); the plugin moved to the next address at once. Once in a while is failover working; every few minutes is a link that drops |
+| N.I.N.A.'s log says *… names `…`, which this agent does not take* | the service gave an address whose host is not one of the Service URL's, or under one; it is not used. If it is genuine, add it (or a domain it is under) to the Service URL |
+| The status line says *via* a node's name | which of the service's machines the plugin is connected to (protocol v14); it stays there until that connection fails |
 | Frames stay in the spool long after they were uploaded | the service lets go of a frame only once both of its stores hold it, which can take hours; the plugin keeps every frame until then, over the cap too |
 
 When in doubt, read the night back from the service's log page before opening N.I.N.A.'s files.

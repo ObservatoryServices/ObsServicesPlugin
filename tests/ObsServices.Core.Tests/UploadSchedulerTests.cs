@@ -49,6 +49,11 @@ public class UploadSchedulerTests {
 
         public HashSet<string> Finished { get; } = new();
 
+        /// <summary>The bytes of a frame taken so far (what a <c>HEAD</c> says).</summary>
+        public long Offset(string hash) {
+            lock (received) return received.TryGetValue(hash, out var r) ? r.Length : 0;
+        }
+
         private async Task ServeAsync() {
             while (listener.IsListening) {
                 HttpListenerContext ctx;
@@ -157,7 +162,9 @@ public class UploadSchedulerTests {
 
         using var server = new SlowUploadServer(frames, TimeSpan.FromMilliseconds(150));
 
-        // one grant per frame, as the service sends them, each allowing two lanes
+        // one grant per frame, as the service sends them, each allowing two lanes, on one connection
+        agent.OpenGrantsForTest();
+
         foreach (var hash in frames.Keys) {
             await agent.InjectAsync(new ImageGrant { Hashes = { hash }, UploadUrl = server.Url, Token = "tcg_t", ExpiresAt = Timestamp.Now() + 3600, MaxConcurrency = 2, MaxChunk = 2880 });
         }
@@ -184,5 +191,64 @@ public class UploadSchedulerTests {
         Assert.That(server.Started.Skip(2).Take(2), Is.EquivalentTo(waited.Take(2)), "the two oldest waiting frames went next");
         Assert.That(server.Started.Skip(4).Take(2), Is.EquivalentTo(waited.Skip(2).Take(2)), "then the two youngest");
         Assert.That(agent.UploadQueue, Is.Empty);
+    }
+
+    [Test]
+    public async Task AnUploadStopsWithItsConnectionAndGoesOnUnderTheNextGrantFromWhereTheServiceIs() {
+        // protocol v14: a grant is good only while the connection it came on lasts; the next node grants again
+        var agent = TestAgent.Create("http://127.0.0.1:1", "site", "tca_none", 34.0, -118.0, spoolDir: dir);
+        var spool = agent.Spool!;
+        agent.UploadSettleDelay = TimeSpan.Zero;
+        var rng = new Random(7);
+        var pixels = new ushort[96 * 64];
+
+        for (var k = 0; k < pixels.Length; k++) {
+            pixels[k] = (ushort)rng.Next(0, 65536);
+        }
+
+        var fits = Fits.Write(pixels, 96, 64);
+        var described = FrameDescriber.Describe(fits, new FrameInfo { Kind = ImageKind.Light, Camera = "cam", CapturedAt = 1_800_000_000, ExposureS = 1 });
+        spool.Add(described, fits);
+        var hash = described.Hash;
+        using var server = new SlowUploadServer(new() { [hash] = fits }, TimeSpan.FromMilliseconds(250));
+        ImageGrant Grant() => new() { Hashes = { hash }, UploadUrl = server.Url, Token = "tcg_t", ExpiresAt = Timestamp.Now() + 3600, MaxConcurrency = 2, MaxChunk = 2880 };
+
+        agent.OpenGrantsForTest();
+        agent.Connected.Set();
+        await agent.InjectAsync(Grant());
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
+
+        while (server.Offset(hash) < 2 * 2880 && DateTime.UtcNow < deadline) {
+            await Task.Delay(20);
+        }
+
+        Assert.That(server.Offset(hash), Is.GreaterThanOrEqualTo(2 * 2880), "under way");
+
+        // the connection ends: the upload stops (a chunk already with the service may still land)
+        agent.DropGrantsForTest();
+
+        while (agent.Uploading.Count > 0 && DateTime.UtcNow < deadline) {
+            await Task.Delay(20);
+        }
+
+        await Task.Delay(500);
+        var stopped = server.Offset(hash);
+        await Task.Delay(1000);
+        Assert.That(server.Offset(hash), Is.EqualTo(stopped), "nothing more is sent under that grant");
+        Assert.That(stopped, Is.LessThan(fits.Length));
+        Assert.That(spool.Pending.Select(e => e.Hash), Is.EqualTo(new[] { hash }), "the frame is still held");
+
+        // a grant that arrives between connections is not taken; the next connection's is, from where the service is
+        await agent.InjectAsync(Grant());
+        Assert.That((agent.Uploading.Count, agent.UploadQueue.Count), Is.EqualTo((0, 0)));
+        agent.OpenGrantsForTest();
+        await agent.InjectAsync(Grant());
+
+        while (spool.Pending.Count > 0 && DateTime.UtcNow < deadline) {
+            await Task.Delay(20);
+        }
+
+        Assert.That(server.Finished, Does.Contain(hash), "received whole: it went on from the offset, not from the start");
+        Assert.That(server.Offset(hash), Is.EqualTo(fits.Length));
     }
 }

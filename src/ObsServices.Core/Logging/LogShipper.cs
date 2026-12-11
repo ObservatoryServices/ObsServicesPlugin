@@ -10,22 +10,47 @@ namespace ObsServices.Core.Logging;
 /// time, oldest stream first: a run the last process left, the detail of one that crashed, then this run. Each
 /// batch is dropped from the spool once the service acknowledges it; a batch that fails is sent again later. The
 /// service's hints are honoured: <c>floor</c> (its budget is spent; send only warnings and errors until it lifts)
-/// and <c>retry_after_s</c>. Runs on its own HTTP connection, so the agent socket never carries bulk.
+/// and <c>retry_after_s</c>. Runs on its own HTTP connection, so the agent socket never carries bulk. Posts go to the node the agent
+/// is connected to (v14: <see cref="Moved"/>); one that makes no progress for <see cref="StallTimeout"/> is given up and sent again.
 /// </summary>
 public sealed class LogShipper {
     private readonly LogSpool spool;
     private readonly HttpClient http;
-    private readonly Uri url;
+    private readonly string siteId;
     private readonly string token;
+    private volatile Uri url;
+    private volatile bool moved;
     private double retryAt = double.NegativeInfinity;
     private TimeSpan backoff;
 
+    /// <param name="http">The client posts go out on; its own timeout should be infinite (<see cref="StallTimeout"/> is what gives a post up).</param>
     public LogShipper(LogSpool spool, HttpClient http, string baseUrl, string siteId, string token) {
         this.spool = spool;
         this.http = http;
+        this.siteId = siteId;
         this.token = token;
-        url = new Uri($"{baseUrl.TrimEnd('/')}/agent/{Uri.EscapeDataString(siteId)}/logs");
+        url = LogsUrl(baseUrl);
         backoff = RetryMin;
+    }
+
+    private Uri LogsUrl(string baseUrl) => new($"{baseUrl.TrimEnd('/')}/agent/{Uri.EscapeDataString(siteId)}/logs");
+
+    /// <summary>Where batches are posted.</summary>
+    public Uri Url => url;
+
+    /// <summary>A post that makes no progress for this long is given up, and sent again (v14: 20 s).</summary>
+    public TimeSpan StallTimeout { get; set; } = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// The agent is connected again, to another node or the same one (protocol v14): batches go to <paramref name="baseUrl"/> from now,
+    /// at once.
+    /// </summary>
+    public void Moved(string baseUrl) {
+        url = LogsUrl(baseUrl);
+        retryAt = double.NegativeInfinity;
+        backoff = RetryMin;
+        moved = true;
+        spool.Pending.Set();
     }
 
     /// <summary>Lines wait at most this long before they are posted.</summary>
@@ -66,7 +91,7 @@ public sealed class LogShipper {
             var deadline = DateTime.UtcNow + Interval;
 
             try {
-                while (spool.PendingBytes < BatchTrigger && DateTime.UtcNow < deadline) {
+                while (spool.PendingBytes < BatchTrigger && DateTime.UtcNow < deadline && !moved) {
                     await spool.Pending.WaitAsync(deadline - DateTime.UtcNow, ct).ConfigureAwait(false);
                     spool.Pending.Reset();
                 }
@@ -78,6 +103,7 @@ public sealed class LogShipper {
             }
 
             spool.Pending.Reset();
+            moved = false;
             var now = Timestamp.Now();
 
             if (now < retryAt) {
@@ -150,11 +176,12 @@ public sealed class LogShipper {
             throw new HttpRequestException($"a batch of {batch.Lines.Count} lines packed to {body.Length} bytes; batches now {BatchRawBytes} bytes raw");
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new ByteArrayContent(body) };
+        var to = url;
+        using var request = new HttpRequestMessage(HttpMethod.Post, to) { Content = new ByteArrayContent(body) };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-ndjson");
         request.Content.Headers.ContentEncoding.Add("gzip");
-        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var response = await Stall.SendAsync(http, request, StallTimeout, ct).ConfigureAwait(false);
 
         if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge) {
             BatchRawBytes = Math.Max(64 * 1024, BatchRawBytes / 2);
@@ -175,7 +202,7 @@ public sealed class LogShipper {
 
         if (!response.IsSuccessStatusCode) {
             var text = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            throw new HttpRequestException($"POST {url.AbsolutePath}: {(int)response.StatusCode} {Trim(text)}");
+            throw new HttpRequestException($"POST {to.AbsolutePath}: {(int)response.StatusCode} {Trim(text)}");
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
