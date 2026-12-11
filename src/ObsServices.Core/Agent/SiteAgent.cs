@@ -1,6 +1,9 @@
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using ObsServices.Core.Imaging;
 using ObsServices.Core.Logging;
 using ObsServices.Core.Protocol;
@@ -17,6 +20,17 @@ namespace ObsServices.Core.Agent;
 /// telemetry that could not be sent during an outage (the service de-duplicates on timestamp),
 /// publishes state at a cadence, dispatches what the service sends down and acknowledges commands.
 /// Mirrors <c>observatory.agent.Agent</c> in the service's Python package.
+/// <para>
+/// <b>An agent reaches any of several nodes</b> (protocol v14). It is configured with one address or more (<see cref="Addresses"/>);
+/// <c>welcome</c> says which node it reached (<see cref="Node"/>) and the addresses to use for the site, in order (<see cref="Nodes"/>),
+/// which it keeps on disk (<see cref="NodesFile"/>) and connects through, then through its own. It takes only an address whose host is
+/// one it was configured with, or under one (<see cref="NodeAddress.Accepted"/>). A node that is not to serve the site says
+/// <c>go_to</c> and closes: those are tried next. It stays where it is until the connection fails or it is sent on, never moving back
+/// by itself. The service says something at least every second (<c>beat</c>), and <b><see cref="SilenceTimeout"/> with nothing from it
+/// is a dead connection</b>, whatever the socket says: the next address is tried at once, and only once every one has failed does the
+/// agent wait. State, telemetry and the backlog go only to a node that welcomed it; uploads under a grant stop with the connection the
+/// grant came on (the next node grants again); telemetry's record and the log lines go to the node it is connected to.
+/// </para>
 /// </summary>
 public abstract class SiteAgent {
     private const int MaxFrameBytes = 8 * 1024 * 1024;
@@ -47,9 +61,22 @@ public abstract class SiteAgent {
     private ClientWebSocket? socket;
     private HttpClient? uploadHttp;
     private HttpClient? logHttp;
+    // the nodes (v14): the service's list, where a go_to sent the agent, what was said once of an address not taken
+    private List<string> nodes = new();
+    private readonly List<string> steer = new();
+    private readonly HashSet<string> warned = new();
+    // when the service last said anything (Stopwatch ticks), counted where frames arrive, apart from handling them
+    private long heard;
+    // why the sender abandoned this connection's socket (a stalled link), said in place of what the reader saw of it
+    private volatile string? abandoned;
 
+    /// <param name="baseUrl">
+    /// The address the service is reached at, or several (separated by commas or white space), each an origin
+    /// (<c>https://host[:port]</c>, no path): see <see cref="Addresses"/>.
+    /// </param>
     protected SiteAgent(string baseUrl, string siteId, string token) {
-        BaseUrl = baseUrl.TrimEnd('/');
+        Addresses = NodeAddress.Parse(baseUrl);
+        BaseUrl = Addresses[0];
         SiteId = siteId;
         Token = token;
         UploadRate.Changed += _ => {
@@ -70,11 +97,22 @@ public abstract class SiteAgent {
     /// <summary>How often <see cref="StateAsync"/> is published.</summary>
     public TimeSpan StateInterval { get; set; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>Longest pause between reconnection attempts (doubles from one second).</summary>
+    /// <summary>Longest pause between rounds of connection attempts (doubles from one second, jittered); every address is tried in a round.</summary>
     public TimeSpan ReconnectMax { get; set; } = TimeSpan.FromSeconds(60);
 
-    /// <summary>Give up on a handshake that has not completed in this long and retry.</summary>
-    public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(15);
+    /// <summary>Give up on a connection and its handshake that has not completed in this long, and try the next address (v14: 5 s).</summary>
+    public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// This long with nothing from the service is a dead connection, whatever the socket says (v14: the service says something at
+    /// least every second, a <c>beat</c> when it has nothing else): the socket is dropped and the next address tried at once. A node that
+    /// is gone never says so, and its socket can look open for minutes. Held to only with a service that beats: one before v14 does not
+    /// (its <c>welcome</c> names no node, and none has beaten), and the keep-alive below is what notices it gone.
+    /// </summary>
+    public TimeSpan SilenceTimeout { get; set; } = TimeSpan.FromMilliseconds(NodeAddress.SilenceMs);
+
+    /// <summary><c>go_to</c> answers in a row with no <c>welcome</c> before the agent waits as if every address had failed.</summary>
+    public int GoToMost { get; set; } = 4;
 
     /// <summary>WebSocket ping cadence; the service answers with pongs.</summary>
     public TimeSpan KeepAliveInterval { get; set; } = TimeSpan.FromSeconds(20);
@@ -229,7 +267,33 @@ public abstract class SiteAgent {
     /// <summary>Per-request timeout of the upload client. A chunk is 8 MiB at most, so two minutes covers a slow link.</summary>
     public TimeSpan UploadTimeout { get; set; } = TimeSpan.FromMinutes(2);
 
-    public string BaseUrl { get; }
+    /// <summary>
+    /// The address of the node this agent is connected to, or connects to first (v14: one of <see cref="Nodes"/> or
+    /// <see cref="Addresses"/>, an origin). Telemetry's record and the log lines go here.
+    /// </summary>
+    public string BaseUrl { get; private set; }
+
+    /// <summary>
+    /// The addresses this agent was configured with (v14), as origins, in order: what it falls back to when every address the service
+    /// gave fails, and what any address it takes from the service must be at or under.
+    /// </summary>
+    public IReadOnlyList<string> Addresses { get; }
+
+    /// <summary>The addresses the service gave for this site, in order (v14, from <c>welcome</c>; kept in <see cref="NodesFile"/>). Empty until it gives some.</summary>
+    public IReadOnlyList<string> Nodes {
+        get {
+            lock (gate) return nodes.ToList();
+        }
+    }
+
+    /// <summary>The node this agent last reached (v14, from <c>welcome</c>); empty when the service names none.</summary>
+    public string Node { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// Where the addresses the service gave are kept between runs (v14; JSON, written whole each time they change), read when
+    /// <see cref="RunAsync"/> begins. Null: kept in memory only.
+    /// </summary>
+    public string? NodesFile { get; set; }
 
     public string SiteId { get; }
 
@@ -406,8 +470,13 @@ public abstract class SiteAgent {
     public async Task RunAsync(CancellationToken cancellationToken = default) {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopping.Token);
         var ct = linked.Token;
-        var delay = TimeSpan.FromSeconds(1);
-        var uri = new Uri(WebSocketUrl());
+        LoadNodes();
+
+        lock (gate) {
+            // where it was last served first: the service's list, else the addresses it was configured with
+            BaseUrl = (nodes.Count > 0 ? nodes : Addresses)[0];
+        }
+
         // Sampling runs for the agent's whole life, not per session: during an outage the readings
         // go into the backlog and the site's history has no hole once the service is back.
         var publisher = PublishLoopAsync(ct);
@@ -415,15 +484,16 @@ public abstract class SiteAgent {
 
         if (Logs != null) {
             // logs leave on their own connection, whatever the socket does; they are the one thing that must get out
-            // when the socket is the trouble
-            logHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            // when the socket is the trouble. A post is given up after LogShipper.Stall without progress, not after a total
+            logHttp = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             LogShipper = new LogShipper(Logs, logHttp, BaseUrl, SiteId, Token) { Log = (level, message) => Log(level == LogLevel.Error ? Level.Error : Level.Warn, message) };
             shipping = LogShipper.RunAsync(ct);
         }
 
         if (Record is { } record) {
-            // the record is written whatever the socket does, from the first value on
+            // the record is written whatever the socket does, from the first value on, and sent where the agent is
             record.Say ??= RecordSaid;
+            record.Moved(BaseUrl);
 
             try {
                 record.Start();
@@ -432,64 +502,7 @@ public abstract class SiteAgent {
             }
         }
 
-        while (!ct.IsCancellationRequested) {
-            using var ws = new ClientWebSocket();
-
-            try {
-                ws.Options.SetRequestHeader("Authorization", $"Bearer {Token}");
-                ws.Options.KeepAliveInterval = KeepAliveInterval;
-#if NET9_0_OR_GREATER
-                ws.Options.KeepAliveTimeout = KeepAliveTimeout;
-#endif
-                ws.Options.CollectHttpResponseDetails = true;
-
-                using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
-                    handshake.CancelAfter(ConnectTimeout);
-
-                    try {
-                        await ws.ConnectAsync(uri, handshake.Token).ConfigureAwait(false);
-                    } catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
-                        throw new TimeoutException($"no handshake within {ConnectTimeout.TotalSeconds:0}s");
-                    }
-                }
-
-                delay = TimeSpan.FromSeconds(1);
-                ConsecutiveFailures = 0;
-                LastError = null;
-                var opened = DateTime.UtcNow;
-
-                try {
-                    await SessionAsync(ws, ct).ConfigureAwait(false);
-                } catch (Exception e) when (!ct.IsCancellationRequested) {
-                    Log(Level.Warn, $"agent socket: session ended after {Describe(DateTime.UtcNow - opened)}: {DescribeFailure(ws, e)}");
-                    throw;
-                }
-
-                LastError = "connection closed by the service";
-                Log(Level.Info, $"agent socket: closed by the service after {Describe(DateTime.UtcNow - opened)}");
-            } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-                break;
-            } catch (Exception e) {
-                Connected.Reset();
-                socket = null;
-
-                if (ct.IsCancellationRequested) {
-                    break;
-                }
-
-                ConsecutiveFailures++;
-                LastError = DescribeFailure(ws, e);
-                Log(Level.Warn, $"agent socket: {LastError}; reconnecting in {delay.TotalSeconds:0}s", e);
-
-                try {
-                    await Task.Delay(delay, ct).ConfigureAwait(false);
-                } catch (OperationCanceledException) {
-                    break;
-                }
-
-                delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, ReconnectMax.TotalSeconds));
-            }
-        }
+        await RunLoopAsync(ct).ConfigureAwait(false);
 
         Connected.Reset();
         socket = null;
@@ -569,14 +582,284 @@ public abstract class SiteAgent {
         return e.Message;
     }
 
-    private string WebSocketUrl() {
-        var ws = BaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? "wss://" + BaseUrl[8..]
-            : BaseUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ? "ws://" + BaseUrl[7..]
-            : BaseUrl;
-        return $"{ws}/ws/agent/{SiteId}";
+    // ---- the nodes (protocol v14) ----------------------------------------------------------------
+
+    private enum Outcome {
+        /// <summary>It welcomed the agent (and the connection has ended since).</summary>
+        Served,
+        /// <summary>It sent the agent on.</summary>
+        GoTo,
+        /// <summary>It refused the token.</summary>
+        Refused,
+        /// <summary>No connection, or one that ended before a welcome.</summary>
+        Failed,
     }
 
-    private async Task SessionAsync(ClientWebSocket ws, CancellationToken ct) {
+    /// <summary>What one connection has shown so far; read by its watchdog.</summary>
+    private sealed class Link {
+        /// <summary>The service beats on this connection (its welcome names a node, or a beat came): its silence means it is gone.</summary>
+        public volatile bool Beats;
+
+        public volatile bool Welcomed;
+
+        /// <summary>Set when the watchdog took the connection as gone: how long it had heard nothing, seconds.</summary>
+        public double? SilentFor;
+    }
+
+    /// <summary>
+    /// Rounds of connections (v14): every address in turn (<see cref="Round"/>) until one welcomes the agent or sends it on. A
+    /// connection that served and ended is followed at once by the next round, starting after the address it was at; a go_to by the
+    /// next round, starting where it sent the agent; only a round in which every address failed is followed by a wait, longer each time.
+    /// </summary>
+    private async Task RunLoopAsync(CancellationToken ct) {
+        var failedRounds = 0;
+        var sentOn = 0;
+        var startHere = true;
+
+        while (!ct.IsCancellationRequested) {
+            var order = Round(startHere);
+            startHere = false;
+            var outcomes = new List<Outcome>();
+
+            foreach (var address in order) {
+                if (ct.IsCancellationRequested) {
+                    break;
+                }
+
+                var outcome = await AttemptAsync(address, ct).ConfigureAwait(false);
+                outcomes.Add(outcome);
+
+                if (outcome is Outcome.Served or Outcome.GoTo) {
+                    break;
+                }
+            }
+
+            if (ct.IsCancellationRequested) {
+                break;
+            }
+
+            if (outcomes.Count > 0 && outcomes[^1] == Outcome.Served) {
+                // it was there and is gone: the next address at once
+                failedRounds = 0;
+                sentOn = 0;
+                continue;
+            }
+
+            if (outcomes.Count > 0 && outcomes[^1] == Outcome.GoTo) {
+                if (++sentOn <= GoToMost) {
+                    continue;
+                }
+
+                Log(Level.Warn, $"agent socket: sent on {sentOn} times without a welcome; waiting before trying again");
+
+                lock (gate) {
+                    steer.Clear();
+                }
+            }
+
+            // the service answered and refused the token at every address: not transient, but a token minted anew takes effect
+            // without a restart, so it is tried again at the longest wait
+            var refused = outcomes.Count > 0 && outcomes.All(o => o == Outcome.Refused);
+            var delay = refused ? Jitter(ReconnectMax) : Jitter(TimeSpan.FromSeconds(Math.Min(ReconnectMax.TotalSeconds, Math.Pow(2, Math.Min(failedRounds, 30)))));
+            Log(refused ? Level.Error : Level.Warn, refused
+                ? $"agent socket: the agent token was refused at every address ({string.Join(", ", order)}); mint a new one in the site's agent tokens window; reconnecting in {delay.TotalSeconds:0.#}s"
+                : $"agent socket: no address answered ({string.Join(", ", order)}); reconnecting in {delay.TotalSeconds:0.#}s");
+            failedRounds++;
+            sentOn = 0;
+
+            try {
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+            } catch (OperationCanceledException) {
+                break;
+            }
+        }
+    }
+
+    /// <summary>Between half and all of <paramref name="d"/>, so a fleet of agents cut off together does not come back in lockstep.</summary>
+    private static TimeSpan Jitter(TimeSpan d) => TimeSpan.FromSeconds(d.TotalSeconds * (0.5 + 0.5 * Random.Shared.NextDouble()));
+
+    /// <summary>One connection to one address, for as long as it lasts.</summary>
+    private async Task<Outcome> AttemptAsync(string address, CancellationToken ct) {
+        using var ws = new ClientWebSocket();
+
+        try {
+            ws.Options.SetRequestHeader("Authorization", $"Bearer {Token}");
+            ws.Options.KeepAliveInterval = KeepAliveInterval;
+#if NET9_0_OR_GREATER
+            ws.Options.KeepAliveTimeout = KeepAliveTimeout;
+#endif
+            ws.Options.CollectHttpResponseDetails = true;
+
+            using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
+                handshake.CancelAfter(ConnectTimeout);
+
+                try {
+                    await ws.ConnectAsync(NodeAddress.AgentSocket(address, SiteId), handshake.Token).ConfigureAwait(false);
+                } catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
+                    throw new TimeoutException($"no connection within {ConnectTimeout.TotalSeconds:0.#}s");
+                }
+            }
+
+            return await SessionAsync(ws, address, ct).ConfigureAwait(false);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            return Outcome.Failed;
+        } catch (Exception e) {
+            Connected.Reset();
+            socket = null;
+
+            if (ct.IsCancellationRequested) {
+                return Outcome.Failed;
+            }
+
+            ConsecutiveFailures++;
+            LastError = $"{address}: {DescribeFailure(ws, e)}";
+            Log(Level.Warn, $"agent socket {LastError}", e);
+            return (int)ws.HttpStatusCode is 401 or 403 ? Outcome.Refused : Outcome.Failed;
+        }
+    }
+
+    /// <summary>
+    /// The addresses to try now, in order (v14): where a go_to sent the agent first; then, starting where it is (the first round) or
+    /// with the one after it (a connection failed there), the rest of <see cref="Nodes"/> and <see cref="Addresses"/>.
+    /// </summary>
+    internal List<string> Round(bool startHere) {
+        lock (gate) {
+            var known = Known();
+            var sent = steer.ToList();
+            steer.Clear();
+            var i = known.IndexOf(BaseUrl);
+            var rest = i < 0 ? known : startHere ? known.Skip(i).Concat(known.Take(i)) : known.Skip(i + 1).Concat(known.Take(i + 1));
+            return sent.Concat(rest).Distinct().ToList();
+        }
+    }
+
+    /// <summary>Every address to try: the service's, in its order, then the ones this agent was configured with. Under <see cref="gate"/>.</summary>
+    private List<string> Known() => nodes.Concat(Addresses).Distinct().ToList();
+
+    /// <summary>For tests: where the agent is, the service's list, and where a go_to sends it, as if the service had said so.</summary>
+    internal void SetNodesForTest(string baseUrl, IEnumerable<string> list, IEnumerable<string>? sentTo = null) {
+        lock (gate) {
+            BaseUrl = baseUrl;
+            nodes = list.ToList();
+            steer.Clear();
+            steer.AddRange(sentTo ?? Array.Empty<string>());
+        }
+    }
+
+    /// <summary>The addresses of <paramref name="list"/> this agent takes, as origins; each one it does not take is said once.</summary>
+    private List<string> Taken(IEnumerable<string>? list, string what) {
+        var taken = new List<string>();
+
+        foreach (var x in list ?? Array.Empty<string>()) {
+            var a = NodeAddress.Origin(x);
+
+            if (a == null || !NodeAddress.Accepted(a, Addresses)) {
+                bool first;
+
+                lock (gate) {
+                    first = warned.Add(x ?? string.Empty);
+                }
+
+                if (first) {
+                    Log(Level.Warn, $"{what} names `{x}`, which this agent does not take (its addresses: {string.Join(", ", Addresses)})");
+                }
+
+                continue;
+            }
+
+            if (!taken.Contains(a)) {
+                taken.Add(a);
+            }
+        }
+
+        return taken;
+    }
+
+    /// <summary>The service's list as <see cref="NodesFile"/> kept it, filtered by what this agent takes.</summary>
+    private void LoadNodes() {
+        if (NodesFile is not { } path) {
+            return;
+        }
+
+        try {
+            if (!File.Exists(path) || JsonNode.Parse(File.ReadAllText(path)) is not JsonObject kept || kept["nodes"] is not JsonArray list) {
+                return;
+            }
+
+            var read = list.Select(x => x is JsonValue v && v.TryGetValue<string>(out var a) ? NodeAddress.Origin(a) : null)
+                .Where(a => a != null && NodeAddress.Accepted(a, Addresses)).Select(a => a!).Distinct().Take(64).ToList();
+
+            lock (gate) {
+                nodes = read;
+            }
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) {
+            Log(Level.Warn, $"the service's addresses kept at {path} cannot be read ({e.Message}); going by this agent's own");
+        }
+    }
+
+    /// <summary>The service's list into <see cref="NodesFile"/>, whole or not at all (written beside it, then put in its place).</summary>
+    private void KeepNodes() {
+        if (NodesFile is not { } path) {
+            return;
+        }
+
+        try {
+            var kept = new JsonObject { ["node"] = Node, ["nodes"] = new JsonArray(Nodes.Select(n => (JsonNode)JsonValue.Create(n)!).ToArray()) };
+            var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+
+            if (!string.IsNullOrEmpty(dir)) {
+                Directory.CreateDirectory(dir);
+            }
+
+            var part = path + ".part";
+
+            using (var f = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None)) {
+                f.Write(Encoding.UTF8.GetBytes(kept.ToJsonString()));
+                f.Flush(flushToDisk: true);
+            }
+
+            File.Move(part, path, overwrite: true);
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+            Log(Level.Warn, $"the service's addresses could not be kept at {path}: {e.Message}");
+        }
+    }
+
+    /// <summary>
+    /// <c>welcome</c>: this agent is served at <paramref name="address"/>. What the service says of its nodes is kept, and what goes over
+    /// HTTP (telemetry's record, the log lines) goes there from now.
+    /// </summary>
+    private void Arrived(string address, Welcome w) {
+        var taken = Taken(w.Nodes, $"the service at {address}");
+        var changed = false;
+
+        lock (gate) {
+            BaseUrl = address;
+
+            if (taken.Count > 0 && !taken.SequenceEqual(nodes)) {
+                nodes = taken;
+                changed = true;
+            }
+        }
+
+        Node = w.Node ?? string.Empty;
+
+        if (changed) {
+            KeepNodes();
+        }
+
+        Record?.Moved(address);
+        LogShipper?.Moved(address);
+    }
+
+    private void Heard() => Volatile.Write(ref heard, Stopwatch.GetTimestamp());
+
+    /// <summary>
+    /// One connection: <c>hello</c> first (v14: the service says nothing before it), then what comes, read apart from what is done
+    /// with it, so a slow handler is never taken for a silent service. Nothing but the hello goes to a node before its welcome: state,
+    /// the backlog and the rest only once welcomed. <see cref="Outcome.Served"/> once welcomed, however it ended;
+    /// <see cref="Outcome.GoTo"/> when sent on before that; an exception otherwise.
+    /// </summary>
+    private async Task<Outcome> SessionAsync(ClientWebSocket ws, string address, CancellationToken ct) {
         socket = ws;
         var capabilities = Capabilities.ToList();
 
@@ -589,10 +872,105 @@ public abstract class SiteAgent {
         }
 
         var hello = new Hello { Agent = Name, Version = Version, Protocol = ProtocolJson.Version, Capabilities = capabilities, Entities = Entities().ToList() };
+        abandoned = null;
         await SendRawAsync(ws, hello, ct).ConfigureAwait(false);
+        Heard();
+        var opened = DateTime.UtcNow;
+        var link = new Link();
+        var inbox = Channel.CreateUnbounded<object>(new UnboundedChannelOptions { SingleReader = true });
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var reader = ReadAsync(ws, inbox.Writer, link, session.Token);
+        var watchdog = WatchAsync(ws, address, link, session.Token);
+        Task? sender = null;
+        var outcome = Outcome.Failed;
 
-        // what this agent reaches goes out with the hello, ahead of everything the outage swallowed: the backlog says
-        // its values under endpoints' keys, and the service can only put them on their parts once it knows the keys
+        try {
+            while (true) {
+                object item;
+
+                try {
+                    item = await inbox.Reader.ReadAsync(ct).ConfigureAwait(false);
+                } catch (ChannelClosedException) {
+                    break;
+                }
+
+                if (item is Exception error) {
+                    ct.ThrowIfCancellationRequested();
+                    var why = link.SilentFor is { } quiet ? $"nothing from the service for {quiet:0.0}s" : abandoned ?? DescribeFailure(ws, error);
+
+                    if (outcome != Outcome.Served) {
+                        throw link.SilentFor != null ? new TimeoutException(why) : error is OperationCanceledException ? new WebSocketException(why, error) : error;
+                    }
+
+                    LastError = $"{address}: {why}";
+                    Log(Level.Warn, $"agent socket: session at {address} ended after {Describe(DateTime.UtcNow - opened)}: {why}", error);
+                    return outcome;
+                }
+
+                var message = (Down)item;
+
+                if (message is GoTo go) {
+                    // a node that is not to serve the site: where it says first, in the next round
+                    var to = Taken(go.Nodes, $"go_to from {address}");
+
+                    lock (gate) {
+                        steer.Clear();
+                        steer.AddRange(to);
+                    }
+
+                    LastError = $"{address}: sent on to {(to.Count > 0 ? string.Join(", ", to) : "no address this agent takes")}";
+                    Log(Level.Info, $"agent socket: {LastError}");
+                    return outcome == Outcome.Served ? Outcome.Served : Outcome.GoTo;
+                }
+
+                if (message is Welcome welcome && outcome != Outcome.Served) {
+                    outcome = Outcome.Served;
+                    // a service of v14 or later names its node (if only ""), and beats: from now its silence means it is gone
+                    link.Beats |= welcome.Node != null;
+                    link.Welcomed = true;
+                    Arrived(address, welcome);
+                    sender = await OpenAsync(ws, address, inbox.Writer, session.Token).ConfigureAwait(false);
+                }
+
+                await DispatchAsync(message, ct).ConfigureAwait(false);
+            }
+
+            if (outcome != Outcome.Served) {
+                throw new WebSocketException("the service closed the connection before it welcomed the agent");
+            }
+
+            LastError = $"{address}: connection closed by the service";
+            Log(Level.Info, $"agent socket: closed by the service at {address} after {Describe(DateTime.UtcNow - opened)}");
+            return outcome;
+        } finally {
+            session.Cancel();
+
+            foreach (var t in new[] { reader, watchdog, sender }) {
+                if (t != null) {
+                    try {
+                        await t.ConfigureAwait(false);
+                    } catch (Exception) {
+                        // reported through the inbox, or irrelevant once the connection is over
+                    }
+                }
+            }
+
+            Connected.Reset();
+            socket = null;
+            PruneOutbox();
+
+            if (outcome == Outcome.Served) {
+                DropGrants();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Welcomed: what this agent reaches goes out first, ahead of everything the outage swallowed (the backlog says its values under
+    /// endpoints' keys, and the service can only put them on their parts once it knows the keys); then the sender drains the outbox.
+    /// When the sender fails, the stalled socket is abandoned and the session hears of it through the inbox.
+    /// </summary>
+    private async Task<Task> OpenAsync(ClientWebSocket ws, string address, ChannelWriter<object> inbox, CancellationToken ct) {
         if (EndpointsNow() is { } reached) {
             await SendRawAsync(ws, new EndpointsMsg { Endpoints = reached.ToList() }, ct).ConfigureAwait(false);
         }
@@ -601,47 +979,33 @@ public abstract class SiteAgent {
 
         lock (gate) {
             waiting = urgent.Count + telemetry.Count + (latestTelemetry == null ? 0 : 1);
+            // grants are good while this connection lasts
+            grantsCts = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+            grantSession++;
         }
 
-        Log(Level.Info, waiting == 0 ? "agent socket: connected" : $"agent socket: connected; replaying {waiting} message(s) the outage swallowed");
+        ConsecutiveFailures = 0;
+        LastError = null;
+        var at = Node.Length > 0 ? $"{address} (node {Node})" : address;
+        Log(Level.Info, waiting == 0 ? $"agent socket: connected to {at}" : $"agent socket: connected to {at}; replaying {waiting} message(s) the outage swallowed");
         connectedSince = Now();
         Connected.Set();
-
-        // the sender drains the outbox (the backlog first, then whatever is published from now on); when it
-        // fails, the stalled socket is abandoned and the receive loop below is cut short with the sender's error
-        using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Exception? sendError = null;
-        var sender = SendLoopAsync(ws, session.Token);
+        var sender = SendLoopAsync(ws, ct);
         _ = sender.ContinueWith(t => {
             if (t.IsFaulted) {
-                sendError = t.Exception!.GetBaseException();
+                inbox.TryWrite(t.Exception!.GetBaseException());
             }
-
-            session.Cancel();
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-
-        try {
-            await ReceiveLoopAsync(ws, session.Token).ConfigureAwait(false);
-        } catch (OperationCanceledException) when (!ct.IsCancellationRequested && sendError != null) {
-            throw sendError;
-        } finally {
-            session.Cancel();
-
-            try {
-                await sender.ConfigureAwait(false);
-            } catch (Exception) {
-                // reported through sendError or irrelevant once the session is over
-            }
-
-            Connected.Reset();
-            socket = null;
-            PruneOutbox();
-        }
+        return sender;
     }
 
-    private async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken ct) {
+    /// <summary>
+    /// Read frames for as long as the connection lasts, noting each arrival (<see cref="Heard"/>) before anything is done with it:
+    /// beats stop here, messages go to the inbox in order, and how the connection ended goes last (an exception, or the inbox closed).
+    /// </summary>
+    private async Task ReadAsync(ClientWebSocket ws, ChannelWriter<object> inbox, Link link, CancellationToken ct) {
         try {
-            var buffer = new ArraySegment<byte>(new byte[64 * 1024]);
+            var buffer = new byte[64 * 1024];
             using var frame = new MemoryStream();
 
             while (!ct.IsCancellationRequested) {
@@ -649,13 +1013,14 @@ public abstract class SiteAgent {
                 WebSocketReceiveResult result;
 
                 do {
-                    result = await ws.ReceiveAsync(buffer, ct).ConfigureAwait(false);
+                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct).ConfigureAwait(false);
+                    Heard();
 
                     if (result.MessageType == WebSocketMessageType.Close) {
                         return;
                     }
 
-                    frame.Write(buffer.Array!, buffer.Offset, result.Count);
+                    frame.Write(buffer, 0, result.Count);
 
                     if (frame.Length > MaxFrameBytes) {
                         throw new InvalidOperationException("frame larger than 8 MiB");
@@ -676,15 +1041,41 @@ public abstract class SiteAgent {
                     continue;
                 }
 
+                if (message is Beat) {
+                    link.Beats = true;
+                    continue;
+                }
+
                 if (DropForTest?.Invoke(message) == true) {
                     continue;
                 }
 
-                await DispatchAsync(message, ct).ConfigureAwait(false);
+                inbox.TryWrite(message);
             }
+        } catch (Exception e) {
+            inbox.TryWrite(e);
         } finally {
-            Connected.Reset();
-            socket = null;
+            inbox.TryComplete();
+        }
+    }
+
+    /// <summary>
+    /// Drop a connection the service has said nothing on for <see cref="SilenceTimeout"/>: before its welcome always, after it once the
+    /// service is known to beat (<see cref="Link.Beats"/>).
+    /// </summary>
+    private async Task WatchAsync(ClientWebSocket ws, string address, Link link, CancellationToken ct) {
+        var step = TimeSpan.FromMilliseconds(Math.Clamp(SilenceTimeout.TotalMilliseconds / 8, 10, 500));
+
+        while (!ct.IsCancellationRequested) {
+            await Task.Delay(step, ct).ConfigureAwait(false);
+            var quiet = Stopwatch.GetElapsedTime(Volatile.Read(ref heard));
+
+            if (quiet > SilenceTimeout && (link.Beats || !link.Welcomed)) {
+                link.SilentFor = quiet.TotalSeconds;
+                Log(Level.Warn, $"agent socket {address}: nothing from the service for {quiet.TotalSeconds:0.0}s; taken as gone");
+                ws.Abort();
+                return;
+            }
         }
     }
 
@@ -1006,9 +1397,10 @@ public abstract class SiteAgent {
             try {
                 await ws.SendAsync(bytes, WebSocketMessageType.Text, true, limit.Token).ConfigureAwait(false);
             } catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
+                abandoned = $"the socket accepted nothing for {SendTimeout.TotalSeconds:0}s (stalled link)";
                 ws.Abort();
                 UploadRate.OnStall(Now());
-                throw new TimeoutException($"the socket accepted nothing for {SendTimeout.TotalSeconds:0}s (stalled link)");
+                throw new TimeoutException(abandoned);
             }
 
             var took = DateTime.UtcNow - started;
@@ -1022,6 +1414,17 @@ public abstract class SiteAgent {
             sendLock.Release();
         }
     }
+
+    /// <summary>For tests: grants are taken as on a connection that was welcomed (v14: a grant is good only while its connection lasts).</summary>
+    internal void OpenGrantsForTest() {
+        lock (gate) {
+            grantsCts ??= CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+            grantSession++;
+        }
+    }
+
+    /// <summary>For tests: the connection the grants came on is over.</summary>
+    internal void DropGrantsForTest() => DropGrants();
 
     /// <summary>For tests: feed the agent a message as if the service had sent it.</summary>
     internal Task InjectAsync(Down message) => DispatchAsync(message, stopping.Token);
@@ -1839,7 +2242,10 @@ public abstract class SiteAgent {
     // ignored (the current token is still good or the upload fails and the inventory asks again).
 
     private readonly Dictionary<string, ImageGrant> pendingUploads = new();
-    private readonly Dictionary<string, (ImageGrant Lane, long? OwnRate, long OwnChunk)> inFlight = new();
+    private readonly Dictionary<string, (ImageGrant Lane, long? OwnRate, long OwnChunk, int Session)> inFlight = new();
+    // (v14) a grant is good only while the connection it came on lasts: its uploads stop with it
+    private CancellationTokenSource? grantsCts;
+    private int grantSession;
 
     /// <summary>Lanes for all uploads together; never more than a grant's own <c>max_concurrency</c>.</summary>
     public int UploadConcurrency { get; set; } = 2;
@@ -1859,6 +2265,11 @@ public abstract class SiteAgent {
         }
 
         lock (gate) {
+            if (grantsCts == null) {
+                // the connection it came on is over: the next node grants again
+                return Task.CompletedTask;
+            }
+
             foreach (var h in grant.Hashes) {
                 var held = spool.Get(h);
 
@@ -1873,13 +2284,15 @@ public abstract class SiteAgent {
                     Log(Level.Info, $"image {h[..12]}…: the service asks for it again; sending it again");
                 }
 
-                if (inFlight.TryGetValue(h, out var running)) {
+                if (inFlight.TryGetValue(h, out var running) && running.Session == grantSession) {
                     // the service keeps only its newest token for a frame: the upload under way switches to it
                     running.Lane.Token = grant.Token;
                     running.Lane.ExpiresAt = grant.ExpiresAt;
                     running.Lane.UploadUrl = grant.UploadUrl;
                     continue;
                 }
+
+                // (one still stopping with an earlier connection is taken up again under this grant once it has stopped)
 
                 pendingUploads[h] = grant;
             }
@@ -1903,14 +2316,19 @@ public abstract class SiteAgent {
         }
 
         lock (gate) {
-            while (pendingUploads.Count > 0) {
+            while (pendingUploads.Count > 0 && grantsCts is { } cts) {
                 var lanes = Math.Max(1, Math.Min(UploadConcurrency, pendingUploads.Values.Concat(inFlight.Values.Select(f => f.Lane)).Min(g => Math.Max(1, g.MaxConcurrency))));
 
                 if (inFlight.Count >= lanes) {
                     break;
                 }
 
-                var hash = OrderedPending().First();
+                var hash = OrderedPending().FirstOrDefault(h => !inFlight.ContainsKey(h));
+
+                if (hash == null) {
+                    break;
+                }
+
                 var grant = pendingUploads[hash];
                 pendingUploads.Remove(hash);
 
@@ -1920,9 +2338,10 @@ public abstract class SiteAgent {
 
                 // each upload gets its own copy of the grant so its rate can be retuned as lanes fill and empty
                 var lane = new ImageGrant { Hashes = { hash }, UploadUrl = grant.UploadUrl, Token = grant.Token, ExpiresAt = grant.ExpiresAt, MaxConcurrency = grant.MaxConcurrency, MaxChunk = grant.MaxChunk, RateBps = grant.RateBps };
-                inFlight[hash] = (lane, grant.RateBps, grant.MaxChunk > 0 ? Math.Min(grant.MaxChunk, Images.MaxChunk) : Images.MaxChunk);
+                inFlight[hash] = (lane, grant.RateBps, grant.MaxChunk > 0 ? Math.Min(grant.MaxChunk, Images.MaxChunk) : Images.MaxChunk, grantSession);
                 uploading.Add(hash);
-                var run = Task.Run(() => UploadOneAsync(spool, lane, hash), CancellationToken.None);
+                var token = cts.Token;
+                var run = Task.Run(() => UploadOneAsync(spool, lane, hash, token), CancellationToken.None);
                 grants.Add(run);
                 run.ContinueWith(t => {
                     lock (gate) {
@@ -1951,15 +2370,42 @@ public abstract class SiteAgent {
 
         long? share = EffectiveUploadRateBps is { } cap && cap > 0 ? Math.Max(1, cap / inFlight.Count) : null;
 
-        foreach (var (lane, own, ownChunk) in inFlight.Values) {
+        foreach (var (lane, own, ownChunk, _) in inFlight.Values) {
             lane.RateBps = share is { } s ? (own is { } o && o > 0 ? Math.Min(o, s) : s) : own;
             // never above the grant's own max_chunk (the service answers 413 past it)
             lane.MaxChunk = lane.RateBps is { } r ? Math.Min(ownChunk, Math.Max(64 * 1024, r * 2)) : ownChunk;
         }
     }
 
-    private async Task UploadOneAsync(FrameSpool spool, ImageGrant grant, string hash) {
-        var ct = stopping.Token;
+    /// <summary>
+    /// The connection is over (v14): uploads under its grants stop, and grants not yet begun are dropped. The next node grants again
+    /// (its inventory and the frames announced again ask it to), and an upload goes on from the offset that node's <c>HEAD</c> says.
+    /// </summary>
+    private void DropGrants() {
+        CancellationTokenSource? cts;
+        int waiting, running;
+
+        lock (gate) {
+            cts = grantsCts;
+            grantsCts = null;
+            waiting = pendingUploads.Count;
+            pendingUploads.Clear();
+            running = inFlight.Count;
+        }
+
+        try {
+            // (outside the lock: what is registered on the token runs inside Cancel)
+            cts?.Cancel();
+        } catch (AggregateException e) {
+            Log(Level.Warn, $"image uploads: stopping them: {e.GetBaseException().Message}", e);
+        }
+
+        if (waiting + running > 0) {
+            Log(Level.Info, $"image uploads: {running} under way stop with the connection and {waiting} granted are let go; the next node grants them again");
+        }
+    }
+
+    private async Task UploadOneAsync(FrameSpool spool, ImageGrant grant, string hash, CancellationToken ct) {
         var brief = hash[..12] + "…";
         var http = uploadHttp ??= new HttpClient { Timeout = UploadTimeout };
 

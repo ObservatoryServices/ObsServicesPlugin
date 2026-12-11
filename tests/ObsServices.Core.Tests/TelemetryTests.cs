@@ -538,11 +538,18 @@ public class TelemetryTests {
 
         public int StoreAfter { get; init; }
 
+        /// <summary>Take the request and answer nothing, ever (a node frozen with it on its way).</summary>
+        public bool Hang { get; init; }
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct) {
             var parts = req.RequestUri!.AbsolutePath.Split('/');
             var (kind, sha) = (parts[4], parts[5]);
 
             lock (Requests) Requests.Add((req.Method, kind, sha));
+
+            if (Hang) {
+                await Task.Delay(Timeout.Infinite, ct);
+            }
 
             if (Fail.Count > 0) {
                 var f = Fail[0];
@@ -601,16 +608,22 @@ public class TelemetryTests {
         RunTo(tel, c, h + 3600 + 5, step: 60, each: now => tel.RecordState(now, State(("m1", "ra_deg", now - h), ("m1", "pad", now.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture)))));
 
     [Test]
-    public async Task ABlockIsKeptUntilTheServiceSaysItIsStoredAndASegmentUntilReceived() {
+    public async Task ABlockIsKeptUntilTheServiceSaysItIsStoredAndASegmentUntilItsBlock() {
         var svc = new FakeService { StoreAfter = 2 };
         var c = new Clock(H + 30);
         using var tel = Tel(Path.Combine(dir, "tlm"), c, svc);
         tel.Open();
         RunTo(tel, c, H + 11 * 60, step: 60, each: now => tel.RecordState(now, State(("m1", "ra_deg", now - H))));
         Assert.That(await tel.ShipAsync(), Is.GreaterThanOrEqualTo(1));
-        Assert.That(tel.Spool.Files(), Is.Empty, "a segment is let go of once it is received");
-        Assert.That(svc.Puts("segments"), Is.Not.Empty);
+        var sent = svc.Puts("segments");
+        Assert.That(sent, Is.Not.Empty);
+        Assert.That(tel.Spool.Files().Select(f => f.Kind), Is.EqualTo(Enumerable.Repeat(SpoolKind.Segment, sent.Count)), "a segment the service has is kept (v14)");
+        var before = svc.Requests.Count;
+        c.T += 600;
+        await tel.ShipAsync();
+        Assert.That(svc.Requests, Has.Count.EqualTo(before), "and not asked about again while the agent stays where it is");
         RunTo(tel, c, H + 3600 + 5, step: 60, each: now => tel.RecordState(now, State(("m1", "ra_deg", now - H))));
+        Assert.That(tel.Spool.Files().Select(f => f.Kind), Is.EqualTo(new[] { SpoolKind.Block }), "the hour's block takes its segments' place");
         var block = tel.Spool.Files().First(f => f.Kind == SpoolKind.Block);
         await tel.ShipAsync();
         Assert.That(svc.Puts("blocks"), Is.EqualTo(new[] { block.Sha }), "sent once");
@@ -627,6 +640,60 @@ public class TelemetryTests {
         Assert.That(svc.Heads[block.Sha], Is.EqualTo(2));
         Assert.That(tel.Stats.Stored, Is.EqualTo(1));
         Assert.That(tel.Sent.Select(s => (s.Kind, s.State)), Does.Contain((SpoolKind.Block, "stored")));
+        await tel.CloseAsync(TimeSpan.Zero);
+    }
+
+    /// <summary>Sends each request to the fake service of its host, as two nodes would answer it.</summary>
+    private sealed class Router : HttpMessageHandler {
+        private readonly Dictionary<string, HttpMessageInvoker> services;
+
+        public Router(Dictionary<string, FakeService> services) => this.services = services.ToDictionary(kv => kv.Key, kv => new HttpMessageInvoker(kv.Value, disposeHandler: false));
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct) => services[req.RequestUri!.Host].SendAsync(req, ct);
+    }
+
+    [Test]
+    public async Task AfterAMoveTheHoursSegmentsAreOfferedAgainAndSentWhereTheyAreMissing() {
+        // Protocol v14: the agent connected to another node (or the same one again). What it sends goes there from the next beat, at
+        // once, and the hour so far is offered to it: asked about by HEAD, sent where the node does not have it
+        var (old, @new) = (new FakeService(), new FakeService());
+        var c = new Clock(H + 30);
+        using var tel = new TelemetryRecord("http://old.test", "site_x", "tca_test", Path.Combine(dir, "tlm"), minFreeBytes: 0, clock: () => c.T,
+            handler: new Router(new() { ["old.test"] = old, ["new.test"] = @new })) { GapS = null, Rng = () => 1.0 };
+        tel.Open();
+        RunTo(tel, c, H + 16 * 60, step: 60, each: now => tel.RecordState(now, State(("m1", "ra_deg", now - H))));
+        await tel.ShipAsync();
+        var segs = old.Puts("segments");
+        Assert.That(segs, Has.Count.GreaterThanOrEqualTo(2));
+        Assert.That(@new.Requests, Is.Empty);
+        // the old node went away with them; one of them reached the new node some other way
+        @new.Stored[("segments", segs[0])] = Array.Empty<byte>();
+        tel.Moved("http://new.test/");
+        Assert.That(tel.BaseUrl, Is.EqualTo("http://old.test"), "taken up by the next send");
+        await tel.ShipAsync();
+        Assert.That(tel.BaseUrl, Is.EqualTo("http://new.test"));
+        Assert.That(@new.Requests.Count(r => r.Kind == "segments" && r.Method == HttpMethod.Head), Is.EqualTo(segs.Count), "every segment of the hour is asked about");
+        await tel.ShipAsync(); // (the next beat)
+        Assert.That(@new.Puts("segments"), Is.EqualTo(segs.Skip(1)), "and those the node does not have are sent");
+        Assert.That(old.Requests, Has.Count.EqualTo(segs.Count), "nothing more goes to the node it left");
+        await tel.CloseAsync(TimeSpan.Zero);
+    }
+
+    [Test]
+    public async Task ARequestThatMakesNoProgressIsGivenUpAndSentAgainWhereTheAgentIsNow() {
+        // a node frozen with the request on its way: its socket open, nothing moving. Given up after the stall, not after a total
+        var (old, @new) = (new FakeService { Hang = true }, new FakeService());
+        var c = new Clock(H + 30);
+        using var tel = new TelemetryRecord("http://old.test", "site_x", "tca_test", Path.Combine(dir, "tlm"), minFreeBytes: 0, clock: () => c.T,
+            handler: new Router(new() { ["old.test"] = old, ["new.test"] = @new })) { GapS = null, Rng = () => 1.0, StallTimeout = TimeSpan.FromMilliseconds(300) };
+        tel.Open();
+        RunTo(tel, c, H + 6 * 60, step: 60, each: now => tel.RecordState(now, State(("m1", "ra_deg", now - H))));
+        var took = System.Diagnostics.Stopwatch.StartNew();
+        Assert.That(await tel.ShipAsync(), Is.Zero, "nothing answered");
+        Assert.That(took.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5)));
+        tel.Moved("http://new.test");
+        Assert.That(await tel.ShipAsync(), Is.EqualTo(1), "sent again at once, where the agent is now");
+        Assert.That(@new.Puts("segments"), Has.Count.EqualTo(1));
         await tel.CloseAsync(TimeSpan.Zero);
     }
 
@@ -842,7 +909,8 @@ public class TelemetryTests {
             while (await tel.ShipAsync() > 0) {
             }
 
-            Assert.That(tel.Spool.Files(), Is.Empty);
+            // received, and kept until its hour's block (v14)
+            Assert.That(tel.Spool.Files().Select(f => f.Kind), Is.EqualTo(new[] { SpoolKind.Segment }));
             Assert.That(tel.Spool.Refused(), Is.Empty, "a segment with nothing in it is read, not refused");
             Assert.That(tel.Sent[^1].Kind, Is.EqualTo(SpoolKind.Segment));
 
@@ -913,7 +981,8 @@ public class TelemetryTests {
             await runner.WaitAsync(TimeSpan.FromSeconds(30));
         }
 
-        Assert.That(agent.Record.Spool.Files(), Is.Empty, string.Join(", ", agent.Record.Spool.Files().Select(f => $"{f.Kind} {f.FromUs}")));
+        // every block sent; the segments of the stretch not yet a block stay until it is one (v14)
+        Assert.That(agent.Record.Spool.Files().Where(f => f.Kind != SpoolKind.Segment), Is.Empty, string.Join(", ", agent.Record.Spool.Files().Select(f => $"{f.Kind} {f.FromUs}")));
         Assert.That(agent.Record.Spool.Refused(), Is.Empty, "the service read every file");
         Assert.That(agent.Record.Sent.Any(s => s.Kind == SpoolKind.Block));
         var from = (recorded[0].T - 1).ToString(System.Globalization.CultureInfo.InvariantCulture);

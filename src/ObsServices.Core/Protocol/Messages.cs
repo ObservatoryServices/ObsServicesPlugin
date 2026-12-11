@@ -267,6 +267,31 @@ public sealed class Welcome : Down {
 
     /// <summary>Which agent of the site this connection is (v12): the <c>agent</c> of the manifest's bindings that are its own. Empty from a service before v12.</summary>
     public string Agent { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The node this connection reached (v14), for what the agent says of its link: empty when the service runs as no named node, and
+    /// null from a service before v14 (which does not say it, and sends no <c>beat</c>).
+    /// </summary>
+    public string? Node { get; set; }
+
+    /// <summary>
+    /// The addresses to reach this site's service at, in order (v14): the agent keeps the newest list it was given (on disk) and
+    /// connects through it. Empty: keep the list it has. An agent takes only an address whose host is one it was configured with, or
+    /// under one (<see cref="NodeAddress.Accepted"/>).
+    /// </summary>
+    public List<string> Nodes { get; set; } = new();
+}
+
+/// <summary>Nothing to say (v14): sent whenever the service has said nothing for <see cref="NodeAddress.BeatMs"/>, so an agent knows a quiet node from a dead one.</summary>
+public sealed class Beat : Down {
+}
+
+/// <summary>
+/// Not this node: go to these (v14). The node closes the connection after it; the agent tries these next, in order, then the rest of
+/// its list. A node that is not to serve the site (a standby) says this instead of <c>welcome</c>.
+/// </summary>
+public sealed class GoTo : Down {
+    public List<string> Nodes { get; set; } = new();
 }
 
 /// <summary>
@@ -424,6 +449,8 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
             "image_release" => node.Deserialize<ImageRelease>(inner),
             "log_level" => node.Deserialize<LogLevelRequest>(inner),
             "identify" => node.Deserialize<Identify>(inner),
+            "beat" => new Beat(),
+            "go_to" => node.Deserialize<GoTo>(inner),
             _ => throw new JsonException($"unknown down message type `{type}`"),
         };
     }
@@ -440,6 +467,8 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
             ImageRelease r => ("image_release", r),
             LogLevelRequest l => ("log_level", l),
             Identify i => ("identify", i),
+            Beat b => ("beat", b),
+            GoTo g => ("go_to", g),
             _ => throw new JsonException($"unknown down message {value.GetType().Name}"),
         };
         var node = JsonSerializer.SerializeToNode(payload, payload.GetType(), ProtocolJson.Options) as JsonObject ?? new JsonObject();
@@ -457,7 +486,7 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
 /// <summary>Serializer settings shared by every protocol type.</summary>
 public static class ProtocolJson {
     /// <summary>Wire protocol version this library speaks.</summary>
-    public const int Version = 13;
+    public const int Version = 14;
 
     public static readonly JsonSerializerOptions Options = new() {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,

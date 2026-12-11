@@ -457,14 +457,26 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "journal", $"{ServiceAndSite(serviceUrl, siteId)}.jsonl");
 
     /// <summary>
+    /// Where the addresses the service gave for the site are kept between runs (protocol v14), in N.I.N.A.'s local app data: one file
+    /// per service and site, like the journal.
+    /// </summary>
+    public static string NodesPath(string serviceUrl, string siteId) =>
+        Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "nodes", $"{ServiceAndSite(serviceUrl, siteId)}.json");
+
+    /// <summary>
     /// Where telemetry's record is written until the service has it (its hour journals, sealed blocks and segments, what the service
     /// refused), in N.I.N.A.'s local app data: one directory per service and site, like the journal.
     /// </summary>
     public static string TelemetryDirectory(string serviceUrl, string siteId) =>
         Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "telemetry", ServiceAndSite(serviceUrl, siteId));
 
+    /// <summary>
+    /// A service and site as a name for its files. The service is the first address the setting gives (v14: it may give several), so
+    /// adding addresses after it keeps the journal, the record and the list where they were.
+    /// </summary>
     private static string ServiceAndSite(string serviceUrl, string siteId) {
-        var url = (serviceUrl ?? string.Empty).Trim().TrimEnd('/').ToLowerInvariant();
+        var first = (serviceUrl ?? string.Empty).Split(new[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+        var url = first.Trim().TrimEnd('/').ToLowerInvariant();
         var tag = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(url)))[..8].ToLowerInvariant();
         var site = new string((siteId ?? string.Empty).Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' ? c : '_').ToArray());
         return $"{(site.Length == 0 ? "site" : site)}-{tag}";
@@ -666,6 +678,17 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
             return Task.CompletedTask;
         }
 
+        List<string> addresses;
+
+        try {
+            // one address or several (protocol v14), each an origin
+            addresses = NodeAddress.Parse(Settings.ServiceUrl);
+        } catch (ArgumentException e) {
+            Status = "Not configured";
+            LastMessage = $"Service URL: {e.Message}";
+            return Task.CompletedTask;
+        }
+
         lock (gate) {
             if (IsConnected) {
                 return Task.CompletedTask;
@@ -685,6 +708,8 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
                 UploadRateCapBps = RateCapBps(Settings.UploadRateMbps),
                 UploadRateAuto = Settings.UploadRateAuto,
                 Runner = Settings.TasksRunBySequence ? TaskRunner.External : TaskRunner.Agent,
+                // the service's list of addresses for the site, kept between runs (v14)
+                NodesFile = NodesPath(Settings.ServiceUrl, Settings.SiteId),
             };
 
             try {
@@ -713,7 +738,8 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
 
                 lock (gate) {
                     if (!records.TryGetValue(directory, out var record)) {
-                        records[directory] = record = new TelemetryRecord(Settings.ServiceUrl, Settings.SiteId, Settings.AgentToken, directory);
+                        // (sent where the agent is: it points the record at each node that welcomes it)
+                        records[directory] = record = new TelemetryRecord(addresses[0], Settings.SiteId, Settings.AgentToken, directory);
                     }
 
                     record.Token = Settings.AgentToken;
@@ -843,9 +869,11 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     private async Task WatchConnectionAsync(NinaSiteAgent a, CancellationToken ct) {
         while (!ct.IsCancellationRequested) {
             await a.Connected.WaitAsync(ct);
-            Status = $"Connected to {a.SiteId}";
+            // (which node, when the service names them: protocol v14)
+            var via = a.Node.Length > 0 ? $" via {a.Node}" : string.Empty;
+            Status = $"Connected to {a.SiteId}{via}";
             await a.Ready.WaitAsync(ct);
-            Status = a.Binding.MountEntity == null ? $"Connected to {a.SiteId} (no instrument bound)" : $"Online: {a.SiteId}, instrument {a.Binding.InstrumentId}";
+            Status = a.Binding.MountEntity == null ? $"Connected to {a.SiteId}{via} (no instrument bound)" : $"Online: {a.SiteId}, instrument {a.Binding.InstrumentId}{via}";
             Raise(nameof(SpoolStatus));
 
             // wait for the connection to drop, then report and loop

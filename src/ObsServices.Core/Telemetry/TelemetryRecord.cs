@@ -23,9 +23,11 @@ namespace ObsServices.Core.Telemetry;
 /// beat), so a process that dies loses nothing written and the hour is sealed from it at the next start; sealed files wait in
 /// <see cref="TelemetrySpool"/> until the service has them. They are sent by their content, <c>PUT
 /// /agent/{site}/telemetry/{blocks|segments}/{sha256}</c> with the agent token, and the answer (and a <c>HEAD</c>) says
-/// <c>x-telemetry-state</c>. <b>A block is kept until the service says it is <c>stored</c></b>; a segment is let go of once
-/// <c>received</c>, and an hour's segments go when its block is written. What fails is tried again further apart for as long as it
-/// takes; a 422 is a fault, said loudly and put aside in <c>refused/</c>, never sent again.
+/// <c>x-telemetry-state</c>. <b>A block is kept until the service says it is <c>stored</c></b>; <b>a segment is kept until its hour's
+/// block is written</b> (protocol v14): the service has it once it is <c>received</c>, but a node that takes the agent over does not, so
+/// after every connection (<see cref="Moved"/>) the hour's segments are offered again, by <c>HEAD</c>, and sent to a node that does not
+/// have them. What fails is tried again further apart for as long as it takes; a request that makes no progress for
+/// <see cref="StallTimeout"/> is given up and sent again; a 422 is a fault, said loudly and put aside in <c>refused/</c>, never sent again.
 /// </para>
 /// Thread-safe: <see cref="Record"/> and <see cref="RecordState"/> may be called from anywhere.
 /// </summary>
@@ -92,6 +94,8 @@ public sealed class TelemetryRecord : IDisposable {
     private Task? beating;
     private int users;
     private readonly SemaphoreSlim shipping = new(1, 1);
+    // the address the agent is connected at now, taken up by the next send (Moved)
+    private string? moving;
 
     public TelemetryRecord(string baseUrl, string siteId, string token, string spoolDirectory, double blockS = BlockS, double segmentS = SegmentS,
         long maxBytes = TelemetrySpool.DefaultMaxBytes, long minFreeBytes = TelemetrySpool.DefaultMinFreeBytes, Func<double>? clock = null, HttpMessageHandler? handler = null) {
@@ -109,10 +113,15 @@ public sealed class TelemetryRecord : IDisposable {
         Spool = new TelemetrySpool(spoolDirectory, maxBytes, minFreeBytes, Said);
         hoursDir = Path.Combine(Spool.Directory, "hours");
         http = handler == null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-        http.Timeout = TimeSpan.FromSeconds(30);
+        // (a request is given up when it makes no progress for StallTimeout, not after a total)
+        http.Timeout = Timeout.InfiniteTimeSpan;
     }
 
-    public string BaseUrl { get; }
+    /// <summary>Where files are sent: the node the agent is connected to (v14; <see cref="Moved"/>).</summary>
+    public string BaseUrl { get; private set; }
+
+    /// <summary>A request that makes no progress for this long is given up, and sent again (v14: 20 s).</summary>
+    public TimeSpan StallTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
     public string SiteId { get; }
 
@@ -844,8 +853,8 @@ public sealed class TelemetryRecord : IDisposable {
 
     /// <summary>
     /// Send what is due, oldest first: a file the service has not answered for by <c>PUT</c>, a block it said it received by
-    /// <c>HEAD</c> (further apart each time) until it says stored. Returns how many requests the service answered (0: nothing was
-    /// due, or the link is down).
+    /// <c>HEAD</c> (further apart each time) until it says stored, a segment it has by <c>HEAD</c> once after the agent moved
+    /// (<see cref="Moved"/>). Returns how many requests the service answered (0: nothing was due, or the link is down).
     /// </summary>
     public async Task<int> ShipAsync(double? now = null, int? most = null, CancellationToken ct = default) {
         // one sender at a time: the beat, a close, a test
@@ -858,8 +867,47 @@ public sealed class TelemetryRecord : IDisposable {
         }
     }
 
+    /// <summary>
+    /// The agent is connected again, to another node or the same one (protocol v14): from the next send everything goes to
+    /// <paramref name="baseUrl"/>, at once, and what that node may not have is offered to it again (the hour's segments, by <c>HEAD</c>;
+    /// the blocks it has not said are stored).
+    /// </summary>
+    public void Moved(string baseUrl) {
+        lock (gate) {
+            moving = baseUrl.TrimEnd('/');
+        }
+    }
+
+    /// <summary>Take up a move (<see cref="Moved"/>), under <see cref="shipping"/>.</summary>
+    private void TakeMove(double now) {
+        string? to;
+
+        lock (gate) {
+            to = moving;
+            moving = null;
+        }
+
+        if (to == null) {
+            return;
+        }
+
+        BaseUrl = to;
+        linkNotBefore = 0;
+        failures = 0;
+        var here = Spool.Files().Select(f => f.Name).ToHashSet();
+
+        foreach (var (name, st) in tries.ToList()) {
+            if (!here.Contains(name)) {
+                tries.Remove(name);
+            } else if (st.State is "held" or "received") {
+                st.NotBefore = now;
+            }
+        }
+    }
+
     private async Task<int> ShipNowAsync(double? now, int? most, CancellationToken ct) {
         var t = now ?? clock();
+        TakeMove(t);
 
         if (t < linkNotBefore) {
             return 0;
@@ -880,7 +928,7 @@ public sealed class TelemetryRecord : IDisposable {
                 continue;
             }
 
-            var asking = st.State == "received";
+            var asking = st.State is "received" or "held";
             HttpResponseMessage r;
 
             try {
@@ -901,7 +949,7 @@ public sealed class TelemetryRecord : IDisposable {
                     request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/vnd.apache.parquet");
                 }
 
-                r = await http.SendAsync(request, ct).ConfigureAwait(false);
+                r = await Stall.SendAsync(http, request, StallTimeout, ct).ConfigureAwait(false);
             } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
                 throw;
             } catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException) {
@@ -920,13 +968,14 @@ public sealed class TelemetryRecord : IDisposable {
                         Note(f.Kind, f.Sha, state);
                     }
 
-                    if (f.Kind == SpoolKind.Segment || state == "stored") {
+                    if (f.Kind == SpoolKind.Segment) {
+                        // kept until its hour's block is written (which takes its place), and asked about only after a move (v14)
+                        st.State = "held";
+                        st.NotBefore = double.PositiveInfinity;
+                    } else if (state == "stored") {
                         Spool.Remove(f);
                         tries.Remove(f.Name);
-
-                        if (f.Kind == SpoolKind.Block) {
-                            Stats.Stored++;
-                        }
+                        Stats.Stored++;
                     } else {
                         Spool.MarkReceived(f.Sha, true);
                         st.State = "received";
@@ -1039,7 +1088,8 @@ public sealed class TelemetryRecord : IDisposable {
     /// <summary>
     /// Stop recording: the hour so far is sealed as a segment (its journal stays for the next run), and what the spool holds is sent
     /// within <paramref name="timeout"/> (zero: nothing is sent). What is left stays in the spool for the next run. True when nothing
-    /// was left. While another <see cref="Start"/> is still open this only counts it off.
+    /// was left that the service does not have (segments it has stay until their hour's block). While another <see cref="Start"/> is
+    /// still open this only counts it off.
     /// </summary>
     public async Task<bool> CloseAsync(TimeSpan timeout) {
         Task? b;
@@ -1072,7 +1122,7 @@ public sealed class TelemetryRecord : IDisposable {
             await shipping.WaitAsync().ConfigureAwait(false);
 
             try {
-                foreach (var st in tries.Values) {
+                foreach (var st in tries.Values.Where(st => st.State != "held")) {
                     st.NotBefore = 0;
                 }
             } finally {
@@ -1086,7 +1136,7 @@ public sealed class TelemetryRecord : IDisposable {
             }
         }
 
-        return Spool.Files().Count == 0;
+        return Spool.Files().All(f => f.Kind == SpoolKind.Segment && tries.TryGetValue(f.Name, out var st) && st.State == "held");
     }
 
     public void Dispose() {
@@ -1213,7 +1263,7 @@ public sealed class TelemetryRecord : IDisposable {
     }
 
     private sealed class Try {
-        /// <summary>What the service last said of the file (<c>received</c>), null when it has not answered.</summary>
+        /// <summary>What the service last said of the file (<c>received</c>; <c>held</c> for a segment it has, kept until its hour's block), null when it has not answered.</summary>
         public string? State { get; set; }
 
         public int Polls { get; set; }
