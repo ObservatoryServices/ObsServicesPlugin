@@ -116,7 +116,7 @@ public sealed class Settings {
         set => options.SetValueString(nameof(SpoolDirectory), (value ?? string.Empty).Trim());
     }
 
-    /// <summary>Cap on the spool's copies, gigabytes; frames the service already received go first when over it. 0 = no cap.</summary>
+    /// <summary>Gigabytes of spool past which the plugin warns; nothing is dropped (a frame leaves only on the service's release). 0 = no warning.</summary>
     public double SpoolCapGb {
         get => options.GetValueDouble(nameof(SpoolCapGb), 20);
         set => options.SetValueDouble(nameof(SpoolCapGb), Math.Max(0, value));

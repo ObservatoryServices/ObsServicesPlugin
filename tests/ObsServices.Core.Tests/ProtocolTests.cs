@@ -41,7 +41,7 @@ public class ProtocolTests {
         var root = doc.RootElement;
 
         Assert.That(root.GetProperty("type").GetString(), Is.EqualTo("hello"));
-        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(12));
+        Assert.That(root.GetProperty("protocol").GetInt32(), Is.EqualTo(13));
         Assert.That(root.GetProperty("entities")[0].GetProperty("kind").GetString(), Is.EqualTo("device"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("type").GetString(), Is.EqualTo("number"));
         Assert.That(root.GetProperty("entities")[0].GetProperty("properties")[0].GetProperty("unit").GetString(), Is.EqualTo("C"));
@@ -62,11 +62,33 @@ public class ProtocolTests {
 
     [Test]
     public void AckAndEventSerializeWithSnakeCaseNames() {
-        var ack = ProtocolJson.Encode(new Ack { CommandId = "c1", Ok = false, Message = "no", T = 3.0 });
-        Assert.That(ack, Is.EqualTo("{\"type\":\"ack\",\"command_id\":\"c1\",\"ok\":false,\"message\":\"no\",\"t\":3}"));
+        // every answer says how far it got (v13): there is no `ok`
+        var ack = ProtocolJson.Encode(new Ack { CommandId = "c1", Status = SetStatus.Rejected, Message = "no", T = 3.0 });
+        Assert.That(ack, Is.EqualTo("{\"type\":\"ack\",\"command_id\":\"c1\",\"message\":\"no\",\"status\":\"rejected\",\"t\":3}"));
+        var stale = ProtocolJson.Encode(new Ack { CommandId = "c3", Status = SetStatus.Stale, Message = "too far", Seen = 12, T = 1.0 });
+        Assert.That(stale, Does.Contain("\"status\":\"stale\"").And.Contain("\"seen\":12"));
 
         var ev = ProtocolJson.Encode(new Event { T = 4.0, Level = Level.Warn, Message = "roof stuck" });
         Assert.That(ev, Is.EqualTo("{\"type\":\"event\",\"t\":4,\"level\":\"warn\",\"message\":\"roof stuck\"}"));
+    }
+
+    /// <summary>The service's own wire test (<c>a_command_may_carry_an_envelope_and_a_journal_answers_in_statuses_of_its_own</c>).</summary>
+    [Test]
+    public void ACommandCarriesAnEnvelopeV13() {
+        var json = """{"type":"command","id":"c1","kind":"park","env":{"lane":"park","seq":3,"good_for_ms":9500,"age_ms":500,"session":77,"class":"safe_to_repeat","safer":true}}""";
+        var c = (Command)ProtocolJson.DecodeDown(json);
+        Assert.That((c.Id, c.Kind, c.Args.ContainsKey("env")), Is.EqualTo(("c1", "park", false)), "the envelope is not an argument");
+        var e = c.Env!;
+        Assert.That((e.Lane, e.Seq, e.GoodForMs, e.AgeMs, e.Session, e.Class, e.Safer, e.Earlier), Is.EqualTo(("park", 3UL, 9500UL, 500UL, 77UL, CommandClass.SafeToRepeat, true, false)));
+
+        // an envelope that says nothing of its class is not safe to repeat
+        var bare = (Command)ProtocolJson.DecodeDown("""{"type":"command","id":"c2","kind":"open_roof","env":{"good_for_ms":1,"session":1,"class":"not_safe_to_repeat","earlier":true}}""");
+        Assert.That((bare.Env!.Class, bare.Env.Lane, bare.Env.Safer, bare.Env.Earlier), Is.EqualTo((CommandClass.NotSafeToRepeat, (string?)null, false, true)));
+        var set = (Command)ProtocolJson.DecodeDown("""{"type":"command","id":"s1","kind":"set","entity":"m","values":{"ra_deg":1.5},"env":{"lane":"m.ra_deg","seq":1,"good_for_ms":5000,"session":2,"class":"safe_to_repeat"}}""");
+        Assert.That((set.SetEntity, set.SetValues().Keys.Single(), set.Env!.Lane), Is.EqualTo(("m", "ra_deg", "m.ra_deg")));
+
+        Assert.That(new[] { SetStatus.Unknown, SetStatus.Expired, SetStatus.Stale }.Select(x => ProtocolJson.Encode(new Ack { CommandId = "x", Status = x, T = 1 })), Has.Some.Contains("\"unknown\"").And.Some.Contains("\"expired\"").And.Some.Contains("\"stale\""));
+        Assert.That((SetStatus.Stale.IsTerminal(), SetStatus.Accepted.IsTerminal(), SetStatus.Unknown.IsTerminal(), SetStatus.Expired.IsTerminal()), Is.EqualTo((false, false, true, true)));
     }
 
     [Test]
@@ -147,9 +169,9 @@ public class ProtocolTests {
         Assert.That(((Command)ProtocolJson.DecodeDown("""{"type":"command","id":"c","kind":"park"}""")).SetValues(), Is.Empty);
 
         var done = ProtocolJson.Encode(Ack.ForSet("c2", SetStatus.Done, "reached", new Dictionary<string, Value> { ["ra"] = 12.49 }, 3.0));
-        Assert.That(done, Is.EqualTo("{\"type\":\"ack\",\"command_id\":\"c2\",\"ok\":true,\"message\":\"reached\",\"status\":\"done\",\"observed\":{\"ra\":12.49},\"t\":3}"));
+        Assert.That(done, Is.EqualTo("{\"type\":\"ack\",\"command_id\":\"c2\",\"message\":\"reached\",\"status\":\"done\",\"observed\":{\"ra\":12.49},\"t\":3}"));
         var busy = ProtocolJson.Encode(Ack.ForSet("c3", SetStatus.Busy, "a task is running", null, 4.0));
-        Assert.That(busy, Does.Contain("\"ok\":false").And.Contain("\"status\":\"busy\"").And.Not.Contain("observed"));
+        Assert.That(busy, Does.Not.Contain("\"ok\"").And.Contain("\"status\":\"busy\"").And.Not.Contain("observed"));
         Assert.That(SetReply.Unsupported().Status, Is.EqualTo(SetStatus.Unsupported));
     }
 
@@ -178,7 +200,7 @@ public class ProtocolTests {
 
         var minimal = (TaskAssign)ProtocolJson.DecodeDown("""{"type":"task_assign","id":"t","name":"n","target":{"name":"x","ra_deg":0,"dec_deg":0},"program":{"id":"p","format":"python.script"}}""");
         Assert.That((minimal.Task.Program!.Revision, minimal.Task.Program.Sha256, minimal.Task.Program.Body), Is.EqualTo((0L, "", (string?)null)));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
     }
 
     [Test]
@@ -205,7 +227,7 @@ public class ProtocolTests {
         Assert.That(Images.IsHash(new string('A', 64)), Is.False, "lowercase only");
         Assert.That(ImageKindExtensions.ParseImageKind("DARKFLAT"), Is.EqualTo(ImageKind.Dark));
         Assert.That(ImageKindExtensions.ParseImageKind("SNAPSHOT"), Is.EqualTo(ImageKind.Other));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
     }
 
     [Test]
@@ -276,7 +298,7 @@ public class ProtocolTests {
         Assert.That(Logs.Covers("plugin", "plugin.camera"), Is.True);
         Assert.That(Logs.Covers("plugin", "plugins"), Is.False);
         Assert.That(Logs.Capability, Is.EqualTo("logs"));
-        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
     }
 
     [Test]
@@ -327,7 +349,7 @@ public class ProtocolTests {
         Assert.That((p["binning"], p["roi"]), Is.EqualTo(("2", "100,50,800,600")));
         assign.Task.Sequence[1].Binning = 4;
         Assert.That(TaskPlan.ParametersOf(assign.Task).ContainsKey("binning"), Is.False, "two modes in one task: no single answer");
-        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
     }
 
     /// <summary>v10: the manifest names the site's enclosures, each with the joints that open it and, for a dome, its bearing property.</summary>
@@ -344,7 +366,7 @@ public class ProtocolTests {
         Assert.That(Channels.RoofStates, Is.EqualTo(new[] { "closed", "opening", "open", "closing", "error" }));
         Assert.That((Channels.EnclosureSlewing, Channels.EnclosureFollowing, Channels.EnclosureAtPark, Channels.EnclosureAtHome), Is.EqualTo(("slewing", "following", "at_park", "at_home")));
         Assert.That(ObservatoryAgent.RoofStateOf(RoofActivity.Unknown), Is.EqualTo("error"), "not knowing is not closed");
-        Assert.That(ProtocolJson.Version, Is.EqualTo(12));
+        Assert.That(ProtocolJson.Version, Is.EqualTo(13));
     }
 
     /// <summary>v11: the manifest lists every outlet of every power switch with what the site says it feeds.</summary>

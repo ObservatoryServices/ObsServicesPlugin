@@ -156,12 +156,13 @@ public class ImageTests {
                 var entity = (await ServerFixture.GetAsync($"/api/sites/{siteId}/entities"))["entities"]!.AsArray().First(e => e!["id"]!.GetValue<string>() == cam)!;
                 Assert.That(entity["properties"]!.AsArray().Where(p => p!["writable"]?.GetValue<bool>() == true).Select(p => p!["name"]!.GetValue<string>()), Is.EquivalentTo(new[] { Channels.CameraCooler, Channels.CameraCoolerSetpointC }));
 
-                // a long task is running on the instrument
+                // a long task is running on the instrument; aimed at the meridian near the zenith, whatever the time of day, so the
+                // slew from where the mount starts (hour angle 0, declination 0) is ten seconds at the fake's 4°/s
                 agent.Clock.TimeScale = 1.0;
                 var record = await ServerFixture.PostAsync($"/api/sites/{siteId}/tasks", new {
-                    name = "Vega long",
+                    name = "Meridian long",
                     instrument = mount,
-                    target = new { name = "Vega", ra_deg = 279.23, dec_deg = 38.78 },
+                    target = new { name = "Meridian", ra_deg = Math.Round(ObsServices.Core.Astro.LstDeg(Timestamp.Now(), Lon), 3), dec_deg = Lat },
                     sequence = new[] { new { filter = "L", seconds = 600, count = 1 } },
                 });
                 var taskId = record["task"]!["id"]!.GetValue<string>();
@@ -383,8 +384,8 @@ public class ImageTests {
                 await second.Ready.WaitAsync(TimeSpan.FromSeconds(10));
                 await second.BindAsync();
                 await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "fetched through the inventory");
-                await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{lost.Hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "the lost announcement was made again and the frame fetched");
-                await WaitFor(async () => Received(await ServerFixture.GetAsync($"/api/sites/{siteId}/images/{old.Hash}")) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "the rebuilt announcement too");
+                await WaitFor(async () => await ReceivedYet(siteId, lost.Hash) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "the lost announcement was made again and the frame fetched");
+                await WaitFor(async () => await ReceivedYet(siteId, old.Hash) ? JsonNode.Parse("{}") : null, TimeSpan.FromSeconds(40), "the rebuilt announcement too");
                 await WaitUntil(() => second.Spool!.Count == 0, TimeSpan.FromSeconds(10), "and released");
                 var data = await ServerFixture.Admin.GetAsync($"/api/sites/{siteId}/images/{hash}/data.fits");
                 Assert.That(await data.Content.ReadAsByteArrayAsync(), Is.EqualTo(fits));
@@ -407,6 +408,12 @@ public class ImageTests {
         } finally {
             await ServerFixture.DeleteAsync($"/api/sites/{siteId}");
         }
+    }
+
+    /// <summary>Whether the service has received a frame; false while it has not even heard of it (404).</summary>
+    private static async Task<bool> ReceivedYet(string siteId, string hash) {
+        var r = await ServerFixture.Admin.GetAsync($"/api/sites/{siteId}/images/{hash}");
+        return r.IsSuccessStatusCode && Received(JsonNode.Parse(await r.Content.ReadAsStringAsync())!);
     }
 
     private static async Task<T> WaitFor<T>(Func<Task<T?>> probe, TimeSpan timeout, string what) where T : class {

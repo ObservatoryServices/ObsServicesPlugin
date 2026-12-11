@@ -307,7 +307,7 @@
                 <TextBox Grid.Row="20" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" IsEnabled="{Binding ShareFrames}" Text="{Binding SpoolDirectory, UpdateSourceTrigger=LostFocus}" ToolTip="Where plain FITS copies wait for their upload. Empty: %LOCALAPPDATA%\NINA\ObsServices\spool. Your own image files are never touched." />
 
                 <TextBlock Grid.Row="21" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Spool cap (GB)" />
-                <TextBox Grid.Row="21" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="80" HorizontalAlignment="Left" IsEnabled="{Binding ShareFrames}" Text="{Binding SpoolCapGb, UpdateSourceTrigger=LostFocus}" ToolTip="Copies the service already received are dropped oldest first when the spool grows past this. Frames not yet received are never dropped. 0 = no cap." />
+                <TextBox Grid.Row="21" Grid.Column="1" Margin="0,4" VerticalAlignment="Center" Width="80" HorizontalAlignment="Left" IsEnabled="{Binding ShareFrames}" Text="{Binding SpoolCapGb, UpdateSourceTrigger=LostFocus}" ToolTip="A warning when the spool grows past this. Nothing is dropped: a frame leaves the spool only when the service says it has it stored, which can take hours. 0 = no warning." />
 
                 <TextBlock Grid.Row="22" Grid.Column="0" Margin="0,4,12,4" VerticalAlignment="Center" Text="Delete received copies" />
                 <DockPanel Grid.Row="22" Grid.Column="1" Margin="0,4" IsEnabled="{Binding ShareFrames}">

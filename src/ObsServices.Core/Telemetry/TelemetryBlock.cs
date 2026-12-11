@@ -9,8 +9,23 @@ namespace ObsServices.Core.Telemetry;
 /// <summary>One sample: a channel's name, when (µs since 1970, UTC), its value, and whether it was carried in at the start of its block rather than measured.</summary>
 public readonly record struct TelemetryRow(string Channel, long TUs, Value Value, bool Carried = false);
 
-/// <summary>One site's stretch of time: from (inclusive) to (exclusive) µs, the stretches within it that were recorded, and its rows. A segment is the same thing, shorter.</summary>
+/// <summary>
+/// One channel of a block as columns, the way a record holds it: the value carried in at the block's start (if any), then the
+/// samples <c>T[From..To)</c>, <c>V[From..To)</c>, in time order, one a moment. The lists are read, never changed.
+/// </summary>
+internal readonly record struct ChannelColumns(string Name, Value? Carried, IReadOnlyList<long> T, IReadOnlyList<Value> V, int From, int To) {
+    public int Count => (Carried != null ? 1 : 0) + Math.Max(0, To - From);
+}
+
+/// <summary>
+/// One site's stretch of time: from (inclusive) to (exclusive) µs, the stretches within it that were recorded, and its rows. A segment
+/// is the same thing, shorter. A record hands over an hour as its channels' own columns (<see cref="AddChannel"/>), never as a row a
+/// sample: a busy hour is hundreds of thousands of samples. <see cref="Rows"/> unfolds them, for a reader that wants rows.
+/// </summary>
 public sealed class TelemetryBlock {
+    private List<TelemetryRow>? rows;
+    private List<ChannelColumns>? channels;
+
     public TelemetryBlock(string site, long fromUs, long toUs) {
         Site = site;
         FromUs = fromUs;
@@ -25,7 +40,41 @@ public sealed class TelemetryBlock {
 
     public List<(long From, long To)> Covers { get; } = new();
 
-    public List<TelemetryRow> Rows { get; } = new();
+    /// <summary>The block's rows, in any order. Asked for, a block of columns becomes one of rows (the same block, the same bytes).</summary>
+    public List<TelemetryRow> Rows => rows ??= Unfold();
+
+    /// <summary>A channel as its columns; a block that is rows already takes it as rows.</summary>
+    internal void AddChannel(ChannelColumns channel) {
+        if (rows != null) {
+            Unfold(channel, rows);
+        } else {
+            (channels ??= new()).Add(channel);
+        }
+    }
+
+    /// <summary>The block as columns, or null when it is rows.</summary>
+    internal IReadOnlyList<ChannelColumns>? Channels => rows == null ? channels ?? new List<ChannelColumns>() : null;
+
+    private List<TelemetryRow> Unfold() {
+        var o = new List<TelemetryRow>();
+
+        foreach (var c in channels ?? new List<ChannelColumns>()) {
+            Unfold(c, o);
+        }
+
+        channels = null;
+        return o;
+    }
+
+    private void Unfold(ChannelColumns c, List<TelemetryRow> o) {
+        if (c.Carried is { } carried) {
+            o.Add(new TelemetryRow(c.Name, FromUs, carried, true));
+        }
+
+        for (var i = c.From; i < c.To; i++) {
+            o.Add(new TelemetryRow(c.Name, c.T[i], c.V[i]));
+        }
+    }
 }
 
 /// <summary>
@@ -62,9 +111,12 @@ public static class BlockFormat {
     /// <summary>
     /// A block as its file. Rows may come in any order; the same channel, moment and kind twice: the last stands. A row outside
     /// the stretch, a carried row anywhere but at its start, a number that is not finite or a channel with no name is an
-    /// <see cref="ArgumentException"/>.
+    /// <see cref="ArgumentException"/>. A block of columns (as a record seals it) is written from its columns, a channel at a
+    /// time, as the same bytes its rows would be.
     /// </summary>
-    public static byte[] Write(TelemetryBlock block) {
+    public static byte[] Write(TelemetryBlock block) => block.Channels is { } channels ? WriteColumns(block, channels) : WriteRows(block);
+
+    private static byte[] WriteRows(TelemetryBlock block) {
         var names = block.Rows.Select(r => r.Channel).Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList();
 
         foreach (var n in names) {
@@ -98,14 +150,88 @@ public static class BlockFormat {
             keyed[(ids[r.Channel], r.TUs, !r.Carried)] = r.Value;
         }
 
-        var rows = keyed.ToList();
-        var columns = new List<Column> {
-            Column.Int32("channel", rows.Select(kv => kv.Key.Channel), converted: 13, bitWidth: 32),
-            Column.TimesDelta("t_us", rows.Select(kv => kv.Key.T).ToArray()),
-            Column.Int32("kind", rows.Select(kv => (int)Kind(kv.Value)), converted: 11, bitWidth: 8),
-            Column.Doubles("num", rows.Select(kv => kv.Value.Kind == ValueKind.Text ? (double?)null : kv.Value.AsDouble()!.Value).ToList()),
-            Column.Texts("txt", rows.Select(kv => kv.Value.AsText()).ToList()),
-            Column.Bools("carried", rows.Select(kv => !kv.Key.Measured).ToList()),
+        var rows = keyed.Select(kv => (kv.Key.Channel, kv.Key.T, kv.Value, Carried: !kv.Key.Measured)).ToList();
+        return Assemble(block, names, rows.Count, () => rows);
+    }
+
+    private static byte[] WriteColumns(TelemetryBlock block, IReadOnlyList<ChannelColumns> channels) {
+        var kept = channels.Where(c => c.Count > 0).OrderBy(c => c.Name, StringComparer.Ordinal).ToList();
+        var count = 0;
+
+        for (var k = 0; k < kept.Count; k++) {
+            var c = kept[k];
+
+            if (string.IsNullOrEmpty(c.Name)) {
+                throw new ArgumentException("a channel needs a name");
+            }
+
+            if (k > 0 && kept[k - 1].Name == c.Name) {
+                throw new ArgumentException($"{c.Name}: the channel twice in one block");
+            }
+
+            if (c.Carried is { Kind: ValueKind.Number } carried && !double.IsFinite(carried.AsDouble()!.Value)) {
+                throw new ArgumentException($"{c.Name}: {carried} is not a measurement");
+            }
+
+            var last = long.MinValue;
+
+            for (var i = c.From; i < c.To; i++) {
+                var t = c.T[i];
+
+                if (t < block.FromUs || t >= block.ToUs) {
+                    throw new ArgumentException($"a row at {t} µs is outside the block, {block.FromUs} to {block.ToUs}");
+                }
+
+                if (i > c.From && t <= last) {
+                    throw new ArgumentException($"{c.Name}: samples out of time order at {t} µs");
+                }
+
+                if (c.V[i] is { Kind: ValueKind.Number } v && !double.IsFinite(v.AsDouble()!.Value)) {
+                    throw new ArgumentException($"{c.Name}: {v} is not a measurement");
+                }
+
+                last = t;
+            }
+
+            count += c.Count;
+        }
+
+        // the rows in the order they sort into (by channel, then time, a carried value first), made as they are read: never held
+        IEnumerable<(int Channel, long T, Value Value, bool Carried)> Rows() {
+            for (var k = 0; k < kept.Count; k++) {
+                var c = kept[k];
+
+                if (c.Carried is { } carried) {
+                    yield return (k + 1, block.FromUs, carried, true);
+                }
+
+                for (var i = c.From; i < c.To; i++) {
+                    yield return (k + 1, c.T[i], c.V[i], false);
+                }
+            }
+        }
+
+        return Assemble(block, kept.Select(c => c.Name).ToList(), count, Rows);
+    }
+
+    /// <summary>The file, from its rows in order (<paramref name="rows"/> is read once a column, never kept): a column is made, packed and let go before the next.</summary>
+    private static byte[] Assemble(TelemetryBlock block, IReadOnlyList<string> names, int count, Func<IEnumerable<(int Channel, long T, Value Value, bool Carried)>> rows) {
+        var makers = new List<Func<Column>> {
+            () => Column.Int32("channel", rows().Select(r => r.Channel), converted: 13, bitWidth: 32, count),
+            () => {
+                var times = new long[count];
+                var i = 0;
+
+                foreach (var r in rows()) {
+                    times[i++] = r.T;
+                }
+
+                return Column.TimesDelta("t_us", times);
+            },
+            () => Column.Int32("kind", rows().Select(r => (int)Kind(r.Value)), converted: 11, bitWidth: 8, count),
+            () => Column.Doubles("num", () => rows().Select(r => r.Value.Kind == ValueKind.Text ? (double?)null : r.Value.AsDouble()!.Value), count),
+            () => Column.Texts("txt", () => rows().Select(r => r.Value.AsText())),
+            () => Column.Bools("carried", rows().Select(r => r.Carried)),
         };
 
         var meta = new List<(string, string)> {
@@ -119,33 +245,46 @@ public static class BlockFormat {
 
         var file = new MemoryStream();
         file.Write(Magic);
+        var columns = new List<Column>();
         var chunks = new List<(Column Column, long Offset, long Uncompressed, long Compressed)>();
+        using var zstd = count > 0 ? new Compressor(ZstdLevel) : null;
+        var packing = Array.Empty<byte>(); // one buffer for every page packed
 
-        if (rows.Count > 0) {
-            using var zstd = new Compressor(ZstdLevel);
+        foreach (var make in makers) {
+            var c = make();
+            columns.Add(c);
 
-            foreach (var c in columns) {
-                var page = c.Page;
-                var packed = zstd.Wrap(page).ToArray();
-                var header = new Thrift();
-                header.Struct(() => {
-                    header.I32(1, 0); // DATA_PAGE
-                    header.I32(2, page.Length);
-                    header.I32(3, packed.Length);
-                    header.Field(5, Thrift.TStruct);
-                    header.Struct(() => {
-                        header.I32(1, rows.Count);
-                        header.I32(2, c.Encoding);
-                        header.I32(3, 3); // RLE
-                        header.I32(4, 3); // RLE
-                    });
-                });
-                var head = header.ToArray();
-                var offset = file.Position;
-                file.Write(head);
-                file.Write(packed);
-                chunks.Add((c, offset, head.Length + page.Length, head.Length + packed.Length));
+            if (zstd == null) {
+                continue;
             }
+
+            var page = c.Page;
+            var bound = Compressor.GetCompressBound(page.Length);
+
+            if (packing.Length < bound) {
+                packing = new byte[bound];
+            }
+
+            var packedLength = zstd.Wrap(page, packing);
+            var header = new Thrift();
+            header.Struct(() => {
+                header.I32(1, 0); // DATA_PAGE
+                header.I32(2, page.Length);
+                header.I32(3, packedLength);
+                header.Field(5, Thrift.TStruct);
+                header.Struct(() => {
+                    header.I32(1, count);
+                    header.I32(2, c.Encoding);
+                    header.I32(3, 3); // RLE
+                    header.I32(4, 3); // RLE
+                });
+            });
+            var head = header.ToArray();
+            var offset = file.Position;
+            file.Write(head);
+            file.Write(packing, 0, packedLength);
+            chunks.Add((c, offset, head.Length + page.Length, head.Length + packedLength));
+            c.Drop(); // in the file now
         }
 
         var footer = new Thrift();
@@ -162,7 +301,7 @@ public static class BlockFormat {
                 footer.Struct(() => c.Schema(footer));
             }
 
-            footer.I64(3, rows.Count);
+            footer.I64(3, count);
             footer.Field(4, Thrift.TList);
             footer.List(Thrift.TStruct, chunks.Count == 0 ? 0 : 1);
 
@@ -189,7 +328,7 @@ public static class BlockFormat {
                                 footer.List(Thrift.TBinary, 1);
                                 footer.RawString(c.Name);
                                 footer.I32(4, 6); // ZSTD
-                                footer.I64(5, rows.Count);
+                                footer.I64(5, count);
                                 footer.I64(6, uncompressed);
                                 footer.I64(7, compressed);
                                 footer.I64(9, offset);
@@ -198,7 +337,7 @@ public static class BlockFormat {
                     }
 
                     footer.I64(2, chunks.Sum(c => c.Uncompressed));
-                    footer.I64(3, rows.Count);
+                    footer.I64(3, count);
                     footer.I64(5, chunks[0].Offset);
                     footer.I64(6, chunks.Sum(c => c.Compressed));
                     footer.I16(7, 0);
@@ -287,7 +426,13 @@ public static class BlockFormat {
         /// <summary>The logical type: an unsigned integer of this many bits, 0 for none; -1 for a string.</summary>
         private int logical;
 
-        public byte[] Page { get; private init; } = Array.Empty<byte>();
+        public byte[] Page { get; private set; } = Array.Empty<byte>();
+
+        /// <summary>What a page holds: its own buffer when that is exactly full, else a copy.</summary>
+        private static byte[] Bytes(MemoryStream page) => page.Length == page.Capacity ? page.GetBuffer() : page.ToArray();
+
+        /// <summary>Let go of the page once it is in the file.</summary>
+        public void Drop() => Page = Array.Empty<byte>();
 
         public void Schema(Thrift t) {
             t.I32(1, Type);
@@ -315,8 +460,9 @@ public static class BlockFormat {
             }
         }
 
-        public static Column Int32(string name, IEnumerable<int> values, int converted, int bitWidth) {
-            var page = new MemoryStream();
+        /// <param name="count">How many values (the page is made that size at once).</param>
+        public static Column Int32(string name, IEnumerable<int> values, int converted, int bitWidth, int count) {
+            var page = new MemoryStream(Math.Max(0, count) * 4);
             Span<byte> b = stackalloc byte[4];
 
             foreach (var v in values) {
@@ -324,33 +470,35 @@ public static class BlockFormat {
                 page.Write(b);
             }
 
-            return new Column { Name = name, Type = 1, Encoding = 0, converted = converted, logical = bitWidth, Page = page.ToArray() };
+            return new Column { Name = name, Type = 1, Encoding = 0, converted = converted, logical = bitWidth, Page = Bytes(page) };
         }
 
         public static Column TimesDelta(string name, long[] values) =>
             new() { Name = name, Type = 2, Encoding = 5, Page = DeltaBinaryPacked(values) };
 
-        public static Column Doubles(string name, IReadOnlyList<double?> values) {
-            var page = new MemoryStream();
-            Levels(page, values.Select(v => v.HasValue).ToList());
+        /// <param name="values">Read twice: the definition levels, then the values.</param>
+        public static Column Doubles(string name, Func<IEnumerable<double?>> values, int count) {
+            var page = new MemoryStream(Math.Max(0, count) * 8 + 64);
+            Levels(page, values().Select(v => v.HasValue));
             Span<byte> b = stackalloc byte[8];
 
-            foreach (var v in values) {
+            foreach (var v in values()) {
                 if (v is { } x) {
                     BinaryPrimitives.WriteDoubleLittleEndian(b, x);
                     page.Write(b);
                 }
             }
 
-            return new Column { Name = name, Type = 5, Optional = true, Encoding = 0, Page = page.ToArray() };
+            return new Column { Name = name, Type = 5, Optional = true, Encoding = 0, Page = Bytes(page) };
         }
 
-        public static Column Texts(string name, IReadOnlyList<string?> values) {
+        /// <param name="values">Read twice: the definition levels, then the values.</param>
+        public static Column Texts(string name, Func<IEnumerable<string?>> values) {
             var page = new MemoryStream();
-            Levels(page, values.Select(v => v != null).ToList());
+            Levels(page, values().Select(v => v != null));
             Span<byte> b = stackalloc byte[4];
 
-            foreach (var v in values) {
+            foreach (var v in values()) {
                 if (v != null) {
                     var bytes = System.Text.Encoding.UTF8.GetBytes(v);
                     BinaryPrimitives.WriteInt32LittleEndian(b, bytes.Length);
@@ -362,33 +510,55 @@ public static class BlockFormat {
             return new Column { Name = name, Type = 6, Optional = true, Encoding = 0, converted = 0, logical = -1, Page = page.ToArray() };
         }
 
-        public static Column Bools(string name, IReadOnlyList<bool> values) {
-            var bytes = new byte[(values.Count + 7) / 8];
+        public static Column Bools(string name, IEnumerable<bool> values) {
+            // eight to a byte, the first in the least significant bit
+            var page = new MemoryStream();
+            byte current = 0;
+            var bit = 0;
 
-            for (var i = 0; i < values.Count; i++) {
-                if (values[i]) {
-                    bytes[i / 8] |= (byte)(1 << (i % 8));
+            foreach (var v in values) {
+                if (v) {
+                    current |= (byte)(1 << bit);
+                }
+
+                if (++bit == 8) {
+                    page.WriteByte(current);
+                    current = 0;
+                    bit = 0;
                 }
             }
 
-            return new Column { Name = name, Type = 0, Encoding = 0, Page = bytes };
+            if (bit > 0) {
+                page.WriteByte(current);
+            }
+
+            return new Column { Name = name, Type = 0, Encoding = 0, Page = page.ToArray() };
         }
 
         /// <summary>Definition levels of an optional column (0 absent, 1 present) as RLE runs, behind their length: a data page v1's way.</summary>
-        private static void Levels(MemoryStream page, IReadOnlyList<bool> present) {
+        private static void Levels(MemoryStream page, IEnumerable<bool> present) {
             var runs = new MemoryStream();
-            var i = 0;
+            bool? value = null;
+            long run = 0;
 
-            while (i < present.Count) {
-                var j = i;
-
-                while (j < present.Count && present[j] == present[i]) {
-                    j++;
+            foreach (var p in present) {
+                if (value == p) {
+                    run++;
+                    continue;
                 }
 
-                Uleb(runs, (ulong)(j - i) << 1);
-                runs.WriteByte(present[i] ? (byte)1 : (byte)0);
-                i = j;
+                if (value is { } done) {
+                    Uleb(runs, (ulong)run << 1);
+                    runs.WriteByte(done ? (byte)1 : (byte)0);
+                }
+
+                value = p;
+                run = 1;
+            }
+
+            if (value is { } end) {
+                Uleb(runs, (ulong)run << 1);
+                runs.WriteByte(end ? (byte)1 : (byte)0);
             }
 
             Span<byte> b = stackalloc byte[4];

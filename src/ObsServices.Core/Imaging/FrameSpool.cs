@@ -34,11 +34,20 @@ public sealed class SpoolEntry {
     public string? FileName { get; set; }
 }
 
+/// <summary>A frame was not spooled: the spool's disk is down to its floor (<see cref="FrameSpool.MinFreeBytes"/>).</summary>
+public sealed class SpoolFullException : IOException {
+    public SpoolFullException(string message) : base(message) {
+    }
+}
+
 /// <summary>
 /// The frames an agent holds for the service, on disk: a directory of FITS files and an index that survives
 /// restarts, so the inventory sent after a reconnect is honest. Frames leave when the service releases them
-/// (the file is deleted when the spool owns it and <see cref="DeleteOnRelease"/> is on) or, over the cap,
-/// when they have been uploaded and are only waiting for the release.
+/// (the file is deleted when the spool owns it and <see cref="DeleteOnRelease"/> is on), and only then: the service
+/// releases a frame once it is held in both of its remote stores, which can take hours, and may ask for a frame it
+/// was sent before (a store lost it), so an uploaded frame is kept like any other. Over <see cref="MaxBytes"/> the
+/// spool says so and keeps everything. With its disk down to <see cref="MinFreeBytes"/> it takes no more frames
+/// (<see cref="SpoolFullException"/>): the disk is left to the host's own files and to telemetry.
 /// </summary>
 public sealed class FrameSpool {
     private const string IndexName = "spool.json";
@@ -62,8 +71,29 @@ public sealed class FrameSpool {
 
     public string IndexPath { get; }
 
-    /// <summary>Cap on the bytes of the files the spool owns; uploaded frames are evicted oldest first when over it. Null = no cap.</summary>
+    /// <summary>
+    /// What the spool's own files should stay under; null = no limit. Nothing is dropped over it (a frame leaves only on
+    /// the service's release): <see cref="OverCap"/> says so, for a person to make room or wait for the service.
+    /// </summary>
     public long? MaxBytes { get; set; }
+
+    /// <summary>The spool's own files are over <see cref="MaxBytes"/>.</summary>
+    public bool OverCap => MaxBytes is { } cap && OwnedBytes > cap;
+
+    /// <summary>The free space kept on the spool's disk, by default: room for the host's own frames, telemetry and the system.</summary>
+    public const long DefaultMinFreeBytes = 2L << 30;
+
+    /// <summary>
+    /// The free space a frame may not take the spool's disk under; 0 for none. A frame that would is not spooled (and so
+    /// not shared): <see cref="Add"/> throws <see cref="SpoolFullException"/>.
+    /// </summary>
+    public long MinFreeBytes { get; set; } = DefaultMinFreeBytes;
+
+    /// <summary>The spool's disk is under <see cref="MinFreeBytes"/>: new frames are not being spooled.</summary>
+    public bool BelowFloor => MinFreeBytes > 0 && FreeBytes() is { } free && free < MinFreeBytes;
+
+    /// <summary>For tests: the free bytes on the spool's disk (null: not known).</summary>
+    internal Func<long?>? FreeBytesForTest { get; set; }
 
     /// <summary>Delete an owned file once the service holds the frame durably.</summary>
     public bool DeleteOnRelease { get; set; } = true;
@@ -106,6 +136,10 @@ public sealed class FrameSpool {
             }
 
             if (!File.Exists(path) || new FileInfo(path).Length != fits.LongLength) {
+                if (MinFreeBytes > 0 && FreeBytes() is { } free && free - fits.LongLength < MinFreeBytes) {
+                    throw new SpoolFullException($"the frame spool's disk has {Gb(free)} free, and a frame of {Gb(fits.LongLength)} would take it under the floor of {Gb(MinFreeBytes)}: frames are not spooled, nor shared, until room is made (frames already held leave as the service releases them)");
+                }
+
                 var tmp = path + ".part";
                 File.WriteAllBytes(tmp, fits);
                 File.Move(tmp, path, overwrite: true);
@@ -151,7 +185,6 @@ public sealed class FrameSpool {
         };
         entries[entry.Hash] = entry;
         Save();
-        Trim();
         return entry;
     }
 
@@ -161,8 +194,24 @@ public sealed class FrameSpool {
                 e.Uploaded = true;
                 e.UploadedAt = Timestamp.Now();
                 Save();
-                Trim();
             }
+        }
+    }
+
+    /// <summary>
+    /// The service asks for a frame it was sent before (a store lost it, and the spool still holds it): it is sent
+    /// again. False when the spool does not hold it or it was not uploaded.
+    /// </summary>
+    public bool MarkWantedAgain(string hash) {
+        lock (gate) {
+            if (!entries.TryGetValue(hash, out var e) || !e.Uploaded) {
+                return false;
+            }
+
+            e.Uploaded = false;
+            e.UploadedAt = null;
+            Save();
+            return true;
         }
     }
 
@@ -245,38 +294,14 @@ public sealed class FrameSpool {
         }
     }
 
-    /// <summary>Over <see cref="MaxBytes"/>: drop owned files the service already received, oldest first. Unreceived frames are never dropped.</summary>
-    public IReadOnlyList<SpoolEntry> Trim() {
-        lock (gate) {
-            var evicted = new List<SpoolEntry>();
-
-            if (MaxBytes is not { } cap) {
-                return evicted;
-            }
-
-            var owned = entries.Values.Where(e => e.Owned).Sum(e => e.Bytes);
-
-            foreach (var e in entries.Values.Where(e => e.Owned && e.Uploaded).OrderBy(e => e.UploadedAt ?? e.AnnouncedAt).ToList()) {
-                if (owned <= cap) {
-                    break;
-                }
-
-                entries.Remove(e.Hash);
-                TryDelete(e.Path);
-                owned -= e.Bytes;
-                evicted.Add(e);
-            }
-
-            if (evicted.Count > 0) {
-                Save();
-            }
-
-            return evicted;
-        }
-    }
+    private static string Gb(long bytes) => $"{bytes / 1073741824.0:0.##} GB";
 
     /// <summary>Free space on the spool's disk, or null when it cannot be read.</summary>
     public long? FreeBytes() {
+        if (FreeBytesForTest != null) {
+            return FreeBytesForTest();
+        }
+
         try {
             return new DriveInfo(Directory).AvailableFreeSpace;
         } catch (Exception) {

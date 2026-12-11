@@ -30,8 +30,7 @@ public abstract class SiteAgent {
     private StateMsg? latestTelemetry;
     private readonly Dictionary<string, StateMsg> pendingOutcomes = new();
     private readonly SemaphoreSlim outboxSignal = new(0, int.MaxValue);
-    private readonly Dictionary<string, (ObservationStatus Status, string Message)> finished = new();
-    private readonly Queue<string> finishedOrder = new();
+    private readonly HashSet<string> notMine = new();
     private readonly Dictionary<string, int> starts = new();
     private readonly Queue<string> startsOrder = new();
     private volatile bool stopRequested;
@@ -56,6 +55,7 @@ public abstract class SiteAgent {
         UploadRate.Changed += _ => {
             lock (gate) RetuneRates();
         };
+        Journal = new Journal();
     }
 
     // ---- identity and tuning ------------------------------------------------------------------
@@ -94,8 +94,32 @@ public abstract class SiteAgent {
     /// </summary>
     public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
-    /// <summary>How many finished tasks the agent remembers, to answer a re-assignment with the stored result instead of running the task again.</summary>
+    /// <summary>How many tasks the agent counts starts of (the attempt a frame is stamped with).</summary>
     public int FinishedMemory { get; set; } = 500;
+
+    /// <summary>
+    /// The commands this agent was sent and what came of each, and how each task ended (protocol v13; see
+    /// <see cref="Agent.Journal"/>). In memory unless the host gives it one on disk before <see cref="RunAsync"/>.
+    /// </summary>
+    public Journal Journal {
+        get => journal;
+        set {
+            journal = value ?? throw new ArgumentNullException(nameof(value));
+            var path = value.Path;
+            value.Failed = e => {
+                // loud, but once a minute: every command would say it again
+                var now = Now();
+
+                if (now - journalSaidAt >= 60) {
+                    journalSaidAt = now;
+                    Log(Level.Error, $"journal {path}: cannot be written ({e.Message}); commands safe to repeat, and stop, park and close, are still carried out, others are refused until it can", e);
+                }
+            };
+        }
+    }
+
+    private Journal journal = null!;
+    private double journalSaidAt = double.NegativeInfinity;
 
     /// <summary>
     /// Who starts tasks. <see cref="TaskRunner.Agent"/>: this agent, as its turn comes (<see cref="RunTaskAsync"/>).
@@ -511,7 +535,10 @@ public abstract class SiteAgent {
     /// </summary>
     public async Task StopAsync(TimeSpan? grace = null) {
         stopRequested = true;
-        CancelRunningTasks();
+        // the running and queued tasks are said cancelled ("agent stopped"), which the service takes as their end, as it
+        // does from the Python agent; the journal keeps them begun, not ended, so one whose cancel never reached the
+        // service and that it hands over again after a restart is carried on
+        CancelRunningTasks(ended: false);
         var deadline = DateTime.UtcNow + (grace ?? TimeSpan.FromSeconds(3));
 
         while (DateTime.UtcNow < deadline && IsConnected && (Pending > 0 || RunningTasks.Count > 0)) {
@@ -649,6 +676,10 @@ public abstract class SiteAgent {
                     continue;
                 }
 
+                if (DropForTest?.Invoke(message) == true) {
+                    continue;
+                }
+
                 await DispatchAsync(message, ct).ConfigureAwait(false);
             }
         } finally {
@@ -772,7 +803,7 @@ public abstract class SiteAgent {
 
     /// <summary>Second answer to a set that was accepted: it got there.</summary>
     public Task SetDoneAsync(string requestId, string? message = null, Dictionary<string, Value>? observed = null) =>
-        SendAsync(Ack.ForSet(requestId, SetStatus.Done, message, observed, Now()));
+        AnswerAsync(requestId, SetStatus.Done, message, observed);
 
     /// <summary>The last answer to a set, whatever it is; a <c>done</c> goes out behind the state that shows it.</summary>
     public async Task SetEndAsync(string requestId, SetReply reply, CancellationToken ct = default) {
@@ -780,11 +811,27 @@ public abstract class SiteAgent {
             await PublishStateNowAsync(ct).ConfigureAwait(false);
         }
 
-        await SendAsync(Ack.ForSet(requestId, reply.Status, reply.Message, reply.Observed, Now())).ConfigureAwait(false);
+        await AnswerAsync(requestId, reply.Status, reply.Message, reply.Observed).ConfigureAwait(false);
     }
 
     /// <summary>Second answer to a set that was accepted: it did not get there.</summary>
-    public Task SetFailedAsync(string requestId, string message) => SendAsync(Ack.ForSet(requestId, SetStatus.Rejected, message, null, Now()));
+    public Task SetFailedAsync(string requestId, string message) => AnswerAsync(requestId, SetStatus.Rejected, message);
+
+    /// <summary>
+    /// An answer to a command or a set. A last word goes in the journal before it is said, so a copy of the command
+    /// the service sends again (because this answer was lost) is told the same, and not carried out again.
+    /// </summary>
+    private Task AnswerAsync(string commandId, SetStatus status, string? message, Dictionary<string, Value>? observed = null) {
+        if (status.IsTerminal()) {
+            try {
+                Journal.Done(commandId, status, message, observed);
+            } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+                Log(Level.Error, $"journal: could not write how command {commandId} ended: {e.Message}", e);
+            }
+        }
+
+        return SendAsync(Ack.ForSet(commandId, status, message, observed, Now()));
+    }
 
     /// <summary>Convenience: one entity's properties.</summary>
     public Task PublishAsync(string entityId, IEnumerable<KeyValuePair<string, Value>> properties) {
@@ -894,6 +941,16 @@ public abstract class SiteAgent {
     /// <summary>For tests: a sample into the telemetry lane, as the publish loop puts it.</summary>
     internal void EnqueueTelemetryForTest(StateMsg sample) => EnqueueTelemetry(sample);
 
+    /// <summary>For tests: a message from the service this returns true for is lost on the way, as on a link that misbehaves.</summary>
+    internal Func<Down, bool>? DropForTest { get; set; }
+
+    /// <summary>For tests: the agent stops in the middle, as <see cref="RunAsync"/> does when it ends.</summary>
+    internal Task StopForTestAsync() {
+        stopRequested = true;
+        stopping.Cancel();
+        return CancelAllAsync();
+    }
+
     /// <summary>For tests: take the next outbound message as the sender would.</summary>
     internal Up? TakeOutbound() {
         lock (gate) {
@@ -972,6 +1029,12 @@ public abstract class SiteAgent {
     // ---- receiving ------------------------------------------------------------------------------
 
     private async Task DispatchAsync(Down message, CancellationToken ct) {
+        if (message is Command { Env: { } env } sentAgain && Said(sentAgain, env) is { } said) {
+            // sent again: told what came of it the first time, never carried out twice
+            await SendAsync(new Ack { CommandId = sentAgain.Id, Status = said.Status, Message = said.Message, Observed = said.Observed, Seen = said.Seen, T = Now() }).ConfigureAwait(false);
+            return;
+        }
+
         switch (message) {
             case Welcome w:
                 ServerTimeOffset = w.ServerTime - Now();
@@ -1008,16 +1071,28 @@ public abstract class SiteAgent {
                 break;
 
             case TaskAssign assign when !IsMine(assign.Task):
-                Log(Level.Info, $"task {assign.Task.Id} ({assign.Task.Name}) is for an instrument this agent does not drive; left to whoever does");
+                bool first;
+
+                lock (gate) {
+                    if (notMine.Count > 10_000) {
+                        notMine.Clear();
+                    }
+
+                    first = notMine.Add(assign.Task.Id);
+                }
+
+                if (first) {
+                    // the service sends a hand-over again until it hears; said once
+                    Log(Level.Info, $"task {assign.Task.Id} ({assign.Task.Name}) is for an instrument this agent does not drive; left to whoever does");
+                }
+
                 break;
 
             case TaskAssign assign:
-                Log(Level.Info, $"task {assign.Task.Id} assigned: {assign.Task.Name}{(assign.Task.Have.Count > 0 ? $", {assign.Task.Have.Count} frame(s) already held" : string.Empty)}");
                 StartTask(assign.Task);
                 break;
 
             case TaskCancel cancel:
-                Log(Level.Info, $"task {cancel.TaskId} cancelled by the service{(RunningTasks.Contains(cancel.TaskId) ? " while running" : string.Empty)}");
                 await CancelTaskAsync(cancel.TaskId, "cancelled").ConfigureAwait(false);
                 break;
 
@@ -1027,12 +1102,14 @@ public abstract class SiteAgent {
                 await OnPlanAsync(plan.Instrument, plan.Order, ct).ConfigureAwait(false);
                 break;
 
+            // a command outlives the session it came in: what it does is not cut short by the link, and its last word
+            // goes in the journal however the link fares (a copy sent again in the next session is told it)
             case Command command when command.Kind == CommandKinds.Set:
-                _ = Task.Run(() => HandleSetAsync(command, ct), CancellationToken.None);
+                _ = Task.Run(() => HandleSetAsync(command, stopping.Token), CancellationToken.None);
                 break;
 
             case Command command:
-                _ = Task.Run(() => HandleCommandAsync(command, ct), CancellationToken.None);
+                _ = Task.Run(() => HandleCommandAsync(command, stopping.Token), CancellationToken.None);
                 break;
 
             case ImageGrant grant when Spool != null:
@@ -1052,11 +1129,36 @@ public abstract class SiteAgent {
         }
     }
 
+    /// <summary>
+    /// What the journal says of a command that carries an envelope: null to carry it out (written as begun), else the
+    /// answer to send instead. A journal that cannot be written refuses only a command that is not safe to repeat
+    /// (carried out unwritten, it could be carried out twice); one safe to repeat, or safer (stop, park, close), is
+    /// carried out all the same.
+    /// </summary>
+    private JournalAnswer? Said(Command command, Envelope env) {
+        try {
+            var said = Journal.Take(command.Id, env);
+
+            if (said != null && said.Status != SetStatus.Accepted) {
+                Log(said.Status == SetStatus.Rejected ? Level.Error : Level.Info, $"command {command.Id} ({command.Kind}): {said.Status.ToString().ToLowerInvariant()}, not carried out ({said.Message})");
+            }
+
+            return said;
+        } catch (Exception e) {
+            Log(Level.Error, $"journal: command {command.Id}: {e.Message}", e);
+            return env.Class == CommandClass.SafeToRepeat || env.Safer ? null : new JournalAnswer(SetStatus.Rejected, $"the agent's journal failed: {e.Message}");
+        }
+    }
+
     private async Task HandleSetAsync(Command command, CancellationToken ct) {
         SetReply reply;
 
         try {
             reply = await OnSetAsync(command.Id, command.SetEntity ?? string.Empty, command.SetValues(), ct).ConfigureAwait(false);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            // the agent is stopping: no last word; a copy after a restart is begun again only if safe to repeat
+            Journal.Release(command.Id);
+            return;
         } catch (NotSupportedException e) {
             reply = SetReply.Unsupported(e.Message);
         } catch (Exception e) {
@@ -1076,7 +1178,7 @@ public abstract class SiteAgent {
             var reply = await OnCommandAsync(command, ct).ConfigureAwait(false);
 
             if (reply.Until is { } until) {
-                await SendAsync(Ack.ForSet(command.Id, SetStatus.Accepted, reply.Message, null, Now())).ConfigureAwait(false);
+                await AnswerAsync(command.Id, SetStatus.Accepted, reply.Message).ConfigureAwait(false);
                 var note = await until.ConfigureAwait(false);
                 await CommandEndAsync(command.Id, SetStatus.Done, note, ct).ConfigureAwait(false);
             } else {
@@ -1087,7 +1189,8 @@ public abstract class SiteAgent {
         } catch (NotSupportedException) {
             await CommandEndAsync(command.Id, SetStatus.Unsupported, $"{command.Kind} not supported", ct).ConfigureAwait(false);
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-            // the session is over: the service has given its own verdict on what was open
+            // the agent is stopping: no last word; a copy after a restart is begun again only if safe to repeat
+            Journal.Release(command.Id);
         } catch (Exception e) {
             await CommandEndAsync(command.Id, SetStatus.Rejected, e.Message, ct).ConfigureAwait(false);
         }
@@ -1098,7 +1201,7 @@ public abstract class SiteAgent {
             await PublishStateNowAsync(ct).ConfigureAwait(false);
         }
 
-        await SendAsync(Ack.ForSet(commandId, status, message, null, Now())).ConfigureAwait(false);
+        await AnswerAsync(commandId, status, message).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1121,53 +1224,71 @@ public abstract class SiteAgent {
     // hands an instrument short tasks just in time and keeps a couple queued ahead, and a task is only
     // judged (accepted, inside its window) at the moment it is about to start, not when it arrives.
 
-    /// <summary>Take a task: queued behind whatever is open, started when its turn comes. A known id is ignored (the service re-sends open tasks on reconnect).</summary>
+    /// <summary>
+    /// A hand-over (protocol v13: <b>sent again until the agent says something of the task</b>, its status being the
+    /// acknowledgement). Every copy is answered with where the task stands: one held says <c>accepted</c> (queued) or
+    /// <c>running</c> and is carried on with; one that ended says how it ended and is never run again; a new one is
+    /// written in the journal as begun, queued behind whatever is open and said to be <c>accepted</c>.
+    /// </summary>
     private void StartTask(ObservationTask task) {
-        (ObservationStatus Status, string Message) done;
+        TaskEnd? ended = null;
+        var fresh = false;
 
         lock (gate) {
-            if (tasks.ContainsKey(task.Id)) {
+            if (tasks.TryGetValue(task.Id, out var entry) && !entry.Handle.Closed) {
+                SendOutcome(task.Id, StateMsg.TaskUpdate(task.Id, ReferenceEquals(current, entry.Handle) ? ObservationStatus.Running : ObservationStatus.Accepted, null, null, Now()));
                 return;
             }
 
-            if (finished.TryGetValue(task.Id, out done)) {
-                // the service never heard how this one ended (the report was lost with the link): tell it
-                // again rather than running the task a second time
-                Log(Level.Info, $"task {task.Id} was handed over again; it already ended {done.Status.AsString()} ({done.Message})");
-                SendOutcome(task.Id, StateMsg.TaskUpdate(task.Id, done.Status, done.Status == ObservationStatus.Completed ? 1.0 : null, done.Message, Now()));
-                return;
+            if (entry.Handle != null) {
+                // ending this moment: its end is in the journal and on its way
+                ended = Journal.EndedTask(task.Id);
+            } else {
+                try {
+                    ended = Journal.TakeTask(task.Id);
+                } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+                    Log(Level.Error, $"journal: could not write that task {task.Id} was begun: {e.Message}", e);
+                }
+
+                if (ended == null) {
+                    var handle = new TaskHandle(task, this, stopping.Token);
+                    tasks[task.Id] = (handle, Task.CompletedTask);
+                    queue.Add(handle);
+                    fresh = true;
+                    SendOutcome(task.Id, StateMsg.TaskUpdate(task.Id, ObservationStatus.Accepted, null, null, Now()));
+                }
             }
 
-            var handle = new TaskHandle(task, this, stopping.Token);
-            tasks[task.Id] = (handle, Task.CompletedTask);
-            queue.Add(handle);
+            if (ended != null) {
+                SendOutcome(task.Id, EndWord(task.Id, ended));
+            }
         }
 
-        queueSignal.Release();
-        Pump();
+        if (ended != null) {
+            Log(Level.Info, $"task {task.Id} was handed over again; it already ended {ended.Status.AsString()} ({ended.Message})");
+        } else if (fresh) {
+            Log(Level.Info, $"task {task.Id} assigned: {task.Name}{(task.Have.Count > 0 ? $", {task.Have.Count} frame(s) already held" : string.Empty)}");
+            queueSignal.Release();
+            Pump();
+        }
     }
 
-    /// <summary>Record how a task ended, so a re-assignment after a lost report is answered, not re-run.</summary>
+    /// <summary>How a task ended, as the values written on its entity: what a copy of its hand-over or of its cancel is told.</summary>
+    private StateMsg EndWord(string taskId, TaskEnd end) =>
+        StateMsg.TaskUpdate(taskId, end.Status, end.Status == ObservationStatus.Completed ? 1.0 : null, end.Message, Now());
+
+    /// <summary>Write how a task ended in the journal, before it is said: a copy of its hand-over or of its cancel is told it, and it is never run again.</summary>
     private void Remember(string taskId, ObservationStatus status, string message) {
-        lock (gate) {
-            if (!finished.ContainsKey(taskId)) {
-                finishedOrder.Enqueue(taskId);
-            }
-
-            finished[taskId] = (status, message);
-
-            while (finishedOrder.Count > Math.Max(0, FinishedMemory)) {
-                finished.Remove(finishedOrder.Dequeue());
-            }
+        try {
+            Journal.TaskEnded(taskId, status, message);
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+            Log(Level.Error, $"journal: could not write how task {taskId} ended: {e.Message}", e);
         }
     }
 
-    /// <summary>How a task this agent finished ended, while it is still remembered.</summary>
-    public (ObservationStatus Status, string Message)? FinishedTask(string taskId) {
-        lock (gate) {
-            return finished.TryGetValue(taskId, out var f) ? f : null;
-        }
-    }
+    /// <summary>How a task ended, if the journal knows it did.</summary>
+    public (ObservationStatus Status, string Message)? FinishedTask(string taskId) =>
+        Journal.EndedTask(taskId) is { } end ? (end.Status, end.Message ?? string.Empty) : null;
 
     /// <summary>Start the next queued task when none is running (agent mode only; a host claims them otherwise).</summary>
     private void Pump() {
@@ -1242,8 +1363,7 @@ public abstract class SiteAgent {
         await Ready.WaitAsync(handle.Cancelled).ConfigureAwait(false);
 
         if (!AcceptTask(handle.Task, out var reason)) {
-            Remember(id, ObservationStatus.Skipped, reason ?? "declined by the agent");
-            await PublishAsync(StateMsg.TaskUpdate(id, ObservationStatus.Skipped, null, reason ?? "declined by the agent", Now())).ConfigureAwait(false);
+            EndTask(id, ObservationStatus.Skipped, reason ?? "declined by the agent");
             Finish(handle);
             return false;
         }
@@ -1251,8 +1371,7 @@ public abstract class SiteAgent {
         // a task whose window has closed is not started late: the link may have been down while it
         // waited, and the service has moved on (the same words the other agents use)
         if (handle.Task.Constraints?.Latest is double latest && Now() > latest) {
-            Remember(id, ObservationStatus.Skipped, "its window had closed");
-            await PublishAsync(StateMsg.TaskUpdate(id, ObservationStatus.Skipped, null, "its window had closed", Now())).ConfigureAwait(false);
+            EndTask(id, ObservationStatus.Skipped, "its window had closed");
             Finish(handle);
             return false;
         }
@@ -1262,11 +1381,27 @@ public abstract class SiteAgent {
     }
 
     /// <summary>Report how a claimed task ended and let the next one through.</summary>
-    public async Task EndClaimedAsync(TaskHandle handle, ObservationStatus status, string message) {
+    public Task EndClaimedAsync(TaskHandle handle, ObservationStatus status, string message) {
         handle.Closed = true;
-        Remember(handle.Task.Id, status, message);
-        await PublishAsync(StateMsg.TaskUpdate(handle.Task.Id, status, status == ObservationStatus.Completed ? 1.0 : null, message, Now())).ConfigureAwait(false);
+        // the agent stopping is no end of the task: one handed over again after a restart is carried on
+        EndTask(handle.Task.Id, status, message, ended: !(IsStopping && status == ObservationStatus.Cancelled));
         Finish(handle);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// A task is over: how it ended goes in the journal, then out, in one step under the agent's lock, so a copy of the
+    /// hand-over answered meanwhile is told either where it stood before (and goes out ahead of this) or how it ended,
+    /// never <c>running</c> after its end.
+    /// </summary>
+    private void EndTask(string taskId, ObservationStatus status, string message, bool ended = true) {
+        lock (gate) {
+            if (ended) {
+                Remember(taskId, status, message);
+            }
+
+            SendAsync(StateMsg.TaskUpdate(taskId, status, status == ObservationStatus.Completed ? 1.0 : null, message, Now()));
+        }
     }
 
     /// <summary>The outcome of a task run that ended with <paramref name="error"/> (null: it ran to completion).</summary>
@@ -1301,7 +1436,12 @@ public abstract class SiteAgent {
         }
     }
 
-    /// <summary>Cancel a task: a queued one is dropped and reported at once, a running one sees its token fire, an unknown one is reported cancelled so the service can close it.</summary>
+    /// <summary>
+    /// A cancel (protocol v13: <b>sent again until the agent says the task is over</b>). A running task sees its token
+    /// fire and says how it ended when it has unwound; a queued one is dropped and said cancelled; one that ended says
+    /// how; one this agent never had is said cancelled and written in the journal, so a hand-over that arrives after
+    /// the cancel is not run.
+    /// </summary>
     private async Task CancelTaskAsync(string taskId, string message) {
         TaskHandle? handle;
         var queued = false;
@@ -1316,21 +1456,41 @@ public abstract class SiteAgent {
         }
 
         if (handle != null && !queued) {
+            if (!handle.IsCancelled) {
+                Log(Level.Info, $"task {taskId} cancelled by the service while running");
+            }
+
             CancelHandle(handle);
             return;
         }
 
         if (queued) {
+            Log(Level.Info, $"task {taskId} cancelled by the service before it started");
             handle!.Closed = true;
             handle.Cancellation.Dispose();
-            Remember(taskId, ObservationStatus.Cancelled, message);
+            EndTask(taskId, ObservationStatus.Cancelled, message);
+            return;
         }
 
-        await PublishAsync(StateMsg.TaskUpdate(taskId, ObservationStatus.Cancelled, null, message, Now())).ConfigureAwait(false);
+        lock (gate) {
+            if (Journal.EndedTask(taskId) is { } ended) {
+                SendOutcome(taskId, EndWord(taskId, ended));
+                return;
+            }
+
+            if (tasks.ContainsKey(taskId)) {
+                return; // handed over meanwhile and ending: its end is on its way
+            }
+
+            Remember(taskId, ObservationStatus.Cancelled, message);
+            SendOutcome(taskId, StateMsg.TaskUpdate(taskId, ObservationStatus.Cancelled, null, message, Now()));
+        }
+
+        Log(Level.Info, $"task {taskId} cancelled by the service before it was handed over; remembered, so it is not run if it comes");
     }
 
-    /// <summary>Drop every queued task, reporting each as cancelled with <paramref name="message"/>.</summary>
-    private void DropQueued(string message) {
+    /// <summary>Drop every queued task, reporting each as cancelled with <paramref name="message"/>; with <paramref name="ended"/> false (the agent stopping) the journal keeps them begun.</summary>
+    private void DropQueued(string message, bool ended = true) {
         List<TaskHandle> dropped;
 
         lock (gate) {
@@ -1345,8 +1505,7 @@ public abstract class SiteAgent {
         foreach (var h in dropped) {
             h.Closed = true;
             h.Cancellation.Dispose();
-            Remember(h.Task.Id, ObservationStatus.Cancelled, message);
-            _ = PublishAsync(StateMsg.TaskUpdate(h.Task.Id, ObservationStatus.Cancelled, null, message, Now()));
+            EndTask(h.Task.Id, ObservationStatus.Cancelled, message, ended);
         }
     }
 
@@ -1392,14 +1551,14 @@ public abstract class SiteAgent {
     }
 
     /// <summary>Stop: the running task sees its <see cref="TaskHandle.Cancelled"/> fire and reports <c>cancelled</c> as it unwinds; queued tasks are dropped and reported at once.</summary>
-    protected void CancelRunningTasks() {
+    protected void CancelRunningTasks(bool ended = true) {
         TaskHandle? running;
 
         lock (gate) {
             running = current;
         }
 
-        DropQueued("cancelled");
+        DropQueued(ended ? "cancelled" : "agent stopped", ended);
 
         if (running != null) {
             CancelHandle(running);
@@ -1452,7 +1611,7 @@ public abstract class SiteAgent {
         List<(TaskHandle Handle, Task Run)> running;
         List<Task> uploads;
 
-        DropQueued("agent stopped");
+        DropQueued("agent stopped", ended: false);
 
         lock (gate) {
             running = tasks.Values.ToList();
@@ -1488,10 +1647,27 @@ public abstract class SiteAgent {
     public async Task<string> AnnounceImageAsync(ImageCaptured described, byte[] fits) {
         var spool = Spool ?? throw new InvalidOperationException("no frame spool is attached to this agent");
         RequireAnnouncable(described);
-        await Task.Run(() => spool.Add(described, fits)).ConfigureAwait(false);
+
+        try {
+            await Task.Run(() => spool.Add(described, fits)).ConfigureAwait(false);
+        } catch (SpoolFullException e) {
+            // said every time in the log, and to the service once in ten minutes
+            Log(Level.Error, $"image {described.Hash[..12]}… not shared: {e.Message}");
+            var now = Now();
+
+            if (now - spoolFullSaidAt >= 600) {
+                spoolFullSaidAt = now;
+                await EventAsync($"frames are not being shared: {e.Message}", Level.Error).ConfigureAwait(false);
+            }
+
+            throw;
+        }
+
         await SendAsync(described).ConfigureAwait(false);
         return described.Hash;
     }
+
+    private double spoolFullSaidAt = double.NegativeInfinity;
 
     /// <summary>Announce a FITS file the host keeps itself; the spool references it and never deletes it.</summary>
     public async Task<string> AnnounceImageFileAsync(string path, FrameInfo info) {
@@ -1684,8 +1860,17 @@ public abstract class SiteAgent {
 
         lock (gate) {
             foreach (var h in grant.Hashes) {
-                if (spool.Get(h) is not { Uploaded: false }) {
+                var held = spool.Get(h);
+
+                if (held == null) {
                     continue;
+                }
+
+                if (held.Uploaded && !inFlight.ContainsKey(h)) {
+                    // asked for again while still held (the service's store lost it): sent again. A grant that crossed
+                    // the upload on the way costs one HEAD, which finds every byte already there
+                    spool.MarkWantedAgain(h);
+                    Log(Level.Info, $"image {h[..12]}…: the service asks for it again; sending it again");
                 }
 
                 if (inFlight.TryGetValue(h, out var running)) {

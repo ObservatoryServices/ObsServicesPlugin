@@ -106,21 +106,22 @@ public sealed class Ack : Up {
 
     public string CommandId { get; set; } = string.Empty;
 
-    public bool Ok { get; set; }
-
     public string? Message { get; set; }
 
-    /// <summary>For <c>set</c> commands: how far it got.</summary>
-    public SetStatus? Status { get; set; }
+    /// <summary>How far it got: every answer says (v13; there is no <c>ok</c> any more, and an ack without a status is not read).</summary>
+    public SetStatus Status { get; set; }
 
     /// <summary>For <c>set</c> commands: what the hardware actually settled on.</summary>
     public Dictionary<string, Value>? Observed { get; set; }
 
+    /// <summary>With <c>stale</c> for a command numbered too far on: the last number of its lane carried out (v13).</summary>
+    public ulong? Seen { get; set; }
+
     public double T { get; set; }
 
-    /// <summary>A reply to a <c>set</c>; <c>ok</c> follows from the status.</summary>
+    /// <summary>An answer to a command or a set.</summary>
     public static Ack ForSet(string commandId, SetStatus status, string? message, Dictionary<string, Value>? observed, double t) =>
-        new() { CommandId = commandId, Ok = status is SetStatus.Accepted or SetStatus.Done, Message = message, Status = status, Observed = observed, T = t };
+        new() { CommandId = commandId, Message = message, Status = status, Observed = observed, T = t };
 }
 
 /// <summary>
@@ -144,6 +145,62 @@ public enum SetStatus {
     Superseded,
     /// <summary>No answer in time (issued by the service).</summary>
     Timeout,
+    /// <summary>
+    /// Whether it was carried out is not known, and it was not carried out again (v13): it was taken, the agent stopped
+    /// before it could say, and it is not safe to repeat. For a person.
+    /// </summary>
+    Unknown,
+    /// <summary>It arrived too late to mean anything, and was not carried out (v13).</summary>
+    Expired,
+    /// <summary>
+    /// A copy that was out of date when it arrived (v13): sent in a session that is over, or numbered further on than
+    /// its lane can step (<see cref="Ack.Seen"/> says where the lane stands). Not the end of the command: the service
+    /// sends it again as it should be.
+    /// </summary>
+    Stale,
+}
+
+public static class SetStatusExtensions {
+    /// <summary>Every status is the command's last word except <c>accepted</c> and <c>stale</c>.</summary>
+    public static bool IsTerminal(this SetStatus status) => status is not (SetStatus.Accepted or SetStatus.Stale);
+}
+
+/// <summary>Whether a command whose outcome is not known may be carried out again (v13).</summary>
+public enum CommandClass {
+    /// <summary>A command that does not say is this: not carried out again; the outcome is said to be unknown (open, cycle an outlet).</summary>
+    NotSafeToRepeat,
+    /// <summary>Carried out again: it says what should be so (close, stop, park, a value).</summary>
+    SafeToRepeat,
+}
+
+/// <summary>
+/// What makes a command safe to send again (protocol v13). The service sends a command again until the agent answers;
+/// the agent's <see cref="Agent.Journal"/> answers a repeat with what came of the first and does not act again. Lengths
+/// of time are lengths, counted from when the message arrived, never dates.
+/// </summary>
+public sealed class Envelope {
+    /// <summary>What it sets: of two commands for one thing the later wins. Absent for what nothing could contradict (stop).</summary>
+    public string? Lane { get; set; }
+
+    /// <summary>Its number among the commands of its lane in this session (0 without a lane).</summary>
+    public ulong Seq { get; set; }
+
+    /// <summary>How much longer it means anything.</summary>
+    public ulong GoodForMs { get; set; }
+
+    /// <summary>How long ago it was first asked for.</summary>
+    public ulong AgeMs { get; set; }
+
+    /// <summary>The service's session with this agent: a copy from a session that is over is stale.</summary>
+    public ulong Session { get; set; }
+
+    public CommandClass Class { get; set; } = CommandClass.NotSafeToRepeat;
+
+    /// <summary>It makes things safer (stop, park, close): never dropped as stale, late or out of turn.</summary>
+    public bool Safer { get; set; }
+
+    /// <summary>It was sent before, to a session of this agent that is over.</summary>
+    public bool Earlier { get; set; }
 }
 
 /// <summary>
@@ -249,6 +306,9 @@ public sealed class Command : Down {
     public string Id { get; set; } = string.Empty;
 
     public string Kind { get; set; } = string.Empty;
+
+    /// <summary>What makes it safe to send again (v13): on every command the service sends.</summary>
+    public Envelope? Env { get; set; }
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement> Args { get; set; } = new();
@@ -397,7 +457,7 @@ public sealed class DownJsonConverter : JsonConverter<Down> {
 /// <summary>Serializer settings shared by every protocol type.</summary>
 public static class ProtocolJson {
     /// <summary>Wire protocol version this library speaks.</summary>
-    public const int Version = 12;
+    public const int Version = 13;
 
     public static readonly JsonSerializerOptions Options = new() {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,

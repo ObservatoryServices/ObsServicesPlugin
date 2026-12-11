@@ -109,6 +109,123 @@ public class TelemetryTests {
     }
 
     [Test]
+    public void ABlockOfColumnsIsTheSameBytesAsItsRows() {
+        // as the service's Python agent tests it: random stretches of floats, integers, bools, text and mixtures, carried values, a
+        // sample at the first moment, channels with nothing in the stretch
+        var rng = new Random(20261211);
+        var names = new[] { "m1.ra_deg", "m1.mode", "dome.slewing", "Z.upper", "a.b", "m1.température", "wx.rain" };
+
+        for (var trial = 0; trial < 60; trial++) {
+            var f = H * Us;
+            var cols = new TelemetryBlock("site_x", f, f + 3600 * Us);
+            var rows = new TelemetryBlock("site_x", f, f + 3600 * Us);
+            cols.Covers.Add((f + rng.Next(0, 100) * Us, f + 3600 * Us));
+            rows.Covers.AddRange(cols.Covers);
+
+            foreach (var name in names.Where(_ => rng.Next(3) > 0)) {
+                var kind = rng.Next(5);
+
+                Value Make() => (kind == 4 ? rng.Next(4) : kind) switch {
+                    0 => rng.NextDouble() * 360 - 180,
+                    1 => rng.Next(-5, 5),
+                    2 => rng.Next(2) == 0,
+                    _ => rng.Next(3) == 0 ? "" : "w" + rng.Next(4),
+                };
+
+                Value? carried = rng.Next(3) == 0 ? Make() : default(Value?);
+                var times = new SortedSet<long>();
+                var n = rng.Next(4) == 0 ? 0 : rng.Next(1, 300);
+
+                while (times.Count < n) {
+                    times.Add(f + rng.NextInt64(0, 3600 * Us));
+                }
+
+                if (rng.Next(4) == 0) {
+                    times.Add(f); // measured at the first moment, beside a carried value
+                }
+
+                var t = times.ToArray();
+                var v = t.Select(_ => Make()).ToArray();
+                var from = rng.Next(3) == 0 && t.Length > 2 ? 1 : 0; // a window onto longer lists, as a record hands its series over
+                cols.AddChannel(new ChannelColumns(name, carried, t, v, from, t.Length));
+
+                if (carried is { } cv) {
+                    rows.Rows.Add(new TelemetryRow(name, f, cv, true));
+                }
+
+                for (var i = from; i < t.Length; i++) {
+                    rows.Rows.Add(new TelemetryRow(name, t[i], v[i]));
+                }
+            }
+
+            var shuffled = rows.Rows.OrderBy(_ => rng.Next()).ToList();
+            rows.Rows.Clear();
+            rows.Rows.AddRange(shuffled);
+            var data = BlockFormat.Write(cols);
+            Assert.That(data, Is.EqualTo(BlockFormat.Write(rows)), $"trial {trial}");
+            Assert.That(cols.Rows, Has.Count.EqualTo(rows.Rows.Count), "unfolded");
+            Assert.That(BlockFormat.Write(cols), Is.EqualTo(data), "and once rows, the same bytes");
+        }
+
+        // what is not a block is refused as columns too
+        var g = H * Us;
+
+        foreach (var bad in new[] {
+                     new ChannelColumns("a.b", null, new[] { g + 3600 * Us }, new Value[] { 1.0 }, 0, 1), // past the block
+                     new ChannelColumns("a.b", null, new[] { g + 5 }, new Value[] { double.NaN }, 0, 1),
+                     new ChannelColumns("a.b", double.PositiveInfinity, Array.Empty<long>(), Array.Empty<Value>(), 0, 0),
+                     new ChannelColumns("", 1.0, Array.Empty<long>(), Array.Empty<Value>(), 0, 0),
+                     new ChannelColumns("a.b", null, new[] { g + 9, g + 5 }, new Value[] { 1.0, 2.0 }, 0, 2), // out of order
+                 }) {
+            var b = new TelemetryBlock("site_x", g, g + 3600 * Us);
+            b.AddChannel(bad);
+            Assert.Throws<ArgumentException>(() => BlockFormat.Write(b), bad.ToString());
+        }
+    }
+
+    [Test]
+    public void ABusyHourIsSealedFromItsColumns() {
+        // 20 channels at 10 Hz for an hour: 720,000 samples, the hour that took the Python agent's seal to 220 MB as rows
+        var c = new Clock(H);
+        var path = Path.Combine(dir, "tlm");
+        TelemetryBlock? sealedHour = null;
+        using var tel = new TelemetryRecord("http://obs.test", "site_x", "tca_test", path, minFreeBytes: 0, clock: () => c.T, handler: new FakeService()) {
+            GapS = null,
+            Rng = () => 1.0,
+        };
+        tel.SealedForTest = (kind, b) => sealedHour = kind == SpoolKind.Block ? b : sealedHour;
+        tel.Open();
+        var props = new Dictionary<string, Value>();
+        var state = new Dictionary<string, Dictionary<string, Value>> { ["m"] = props };
+
+        for (var k = 0; k < 36_000; k++) {
+            for (var i = 0; i < 20; i++) {
+                props[$"v{i:00}"] = i == 0 ? (Value)(k % 2 == 0) : i == 1 ? (Value)(k % 600 < 300 ? "tracking" : "slewing") : (Value)(Math.Sin(k / 100.0 + i) * 90);
+            }
+
+            c.T = H + k / 10.0;
+            tel.RecordState(c.T, state);
+        }
+
+        c.T = H + 3600 + TelemetryRecord.GraceSDefault + 1;
+        GC.Collect();
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.That(tel.Tick(), Is.EqualTo(1), "the hour's block");
+        var columns = GC.GetAllocatedBytesForCurrentThread() - before;
+        var file = tel.Spool.Files().Single(f => f.Kind == SpoolKind.Block);
+
+        // the same hour as rows, as it was written before
+        before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.That(sealedHour!.Rows, Has.Count.EqualTo(720_000));
+        var asRows = BlockFormat.Write(sealedHour);
+        var rowsTook = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.That(Sha(asRows), Is.EqualTo(file.Sha), "the same file byte for byte");
+        TestContext.Out.WriteLine($"a 720,000-sample hour: sealed from columns {columns / 1e6:0.#} MB allocated, as rows {rowsTook / 1e6:0.#} MB; the block is {file.Size / 1e6:0.##} MB");
+        Assert.That(columns, Is.LessThan(48_000_000), "a column at a time, nothing a sample (42 MB when written)");
+        Assert.That(columns * 4, Is.LessThan(rowsTook));
+    }
+
+    [Test]
     public void TimesAreDeltaPackedAsParquetSays() {
         var rng = new Random(7);
         var cases = new List<long[]> {

@@ -513,7 +513,12 @@ public sealed class TelemetryRecord : IDisposable {
         return o;
     }
 
-    private TelemetryBlock Snapshot(Hour h, long a, long b) {
+    /// <summary>
+    /// The stretch [a, b) of an hour as a block of its channels' columns, never a row a sample (a busy hour is hundreds of thousands
+    /// of them). <paramref name="handOver"/>: the hour is over and nothing will change it, so its own series are handed over as
+    /// they are; otherwise what is in the stretch is copied (the hour goes on being written while the block is).
+    /// </summary>
+    private TelemetryBlock Snapshot(Hour h, long a, long b, bool handOver = false) {
         var block = new TelemetryBlock(SiteId, a, b);
         var spans = new List<(long, long)>(h.Runs);
 
@@ -522,15 +527,22 @@ public sealed class TelemetryRecord : IDisposable {
         }
 
         block.Covers.AddRange(Merge(spans, a, b));
-
-        foreach (var (name, v) in CarriedAt(h, a)) {
-            block.Rows.Add(new TelemetryRow(name, a, v, true));
-        }
+        var carried = CarriedAt(h, a);
 
         foreach (var (name, s) in h.Series) {
-            foreach (var (t, v) in s.Between(a, b)) {
-                block.Rows.Add(new TelemetryRow(name, t, v));
+            Value? c = carried.Remove(name, out var v) ? v : default(Value?);
+            var (from, to) = s.Range(a, b);
+
+            if (handOver) {
+                block.AddChannel(new ChannelColumns(name, c, s.Times, s.Values, from, to));
+            } else {
+                var (t, x) = s.Copy(from, to);
+                block.AddChannel(new ChannelColumns(name, c, t, x, 0, t.Length));
             }
+        }
+
+        foreach (var (name, v) in carried) {
+            block.AddChannel(new ChannelColumns(name, v, Array.Empty<long>(), Array.Empty<Value>(), 0, 0));
         }
 
         return block;
@@ -618,7 +630,8 @@ public sealed class TelemetryRecord : IDisposable {
             EndLive(h, h.End);
         }
 
-        var block = Snapshot(h, h.Start, h.End);
+        // the hour is over: no sample goes into it again (one late for it is refused), so its series are the block's
+        var block = Snapshot(h, h.Start, h.End, handOver: true);
         h.Close();
         hours.Remove(h.Start);
         sealedUpto = Math.Max(sealedUpto, h.End);
@@ -1133,10 +1146,24 @@ public sealed class TelemetryRecord : IDisposable {
             return i >= 0 && t[i] >= since ? v[i] : default(Value?);
         }
 
-        public IEnumerable<(long T, Value V)> Between(long a, long b) {
-            for (var i = LowerBound(a); i < t.Count && t[i] < b; i++) {
-                yield return (t[i], v[i]);
-            }
+        /// <summary>The samples at a ≤ t &lt; b: indexes [from, to).</summary>
+        public (int From, int To) Range(long a, long b) {
+            var from = LowerBound(a);
+            return (from, Math.Max(from, LowerBound(b)));
+        }
+
+        public IReadOnlyList<long> Times => t;
+
+        public IReadOnlyList<Value> Values => v;
+
+        /// <summary>A copy of the samples [from, to).</summary>
+        public (long[] T, Value[] V) Copy(int from, int to) {
+            var n = Math.Max(0, to - from);
+            var tt = new long[n];
+            var vv = new Value[n];
+            t.CopyTo(from, tt, 0, n);
+            v.CopyTo(from, vv, 0, n);
+            return (tt, vv);
         }
     }
 

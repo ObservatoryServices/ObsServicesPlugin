@@ -17,7 +17,7 @@ public sealed class FitsException : Exception {
 
 /// <summary>A decoded primary HDU: the header as JSON-ready values and the pixels as the service hashes them.</summary>
 public sealed class FitsImage {
-    public FitsImage(JsonObject header, int width, int height, int bitpix, double bzero, double bscale, float[] pixels) {
+    public FitsImage(JsonObject header, int width, int height, int bitpix, double bzero, double bscale, float[] pixels, int planes = 1) {
         Header = header;
         Width = width;
         Height = height;
@@ -25,7 +25,14 @@ public sealed class FitsImage {
         Bzero = bzero;
         Bscale = bscale;
         Pixels = pixels;
+        Planes = planes;
     }
+
+    /// <summary>Planes of the image: 1, or 3 for a colour camera's frame (<c>NAXIS3</c>), one after another in <see cref="Pixels"/>.</summary>
+    public int Planes { get; }
+
+    /// <summary>The first plane: what statistics and the preview are taken of.</summary>
+    public ReadOnlySpan<float> FirstPlane => Pixels.AsSpan(0, Width * Height);
 
     /// <summary>Keyword → value; commentary keywords are arrays of text, a keyword without a value is null.</summary>
     public JsonObject Header { get; }
@@ -40,7 +47,7 @@ public sealed class FitsImage {
 
     public double Bscale { get; }
 
-    /// <summary>Row-major (NAXIS1 fastest), <c>BZERO + BSCALE × raw</c> rounded to single once.</summary>
+    /// <summary>Row-major (NAXIS1 fastest), every plane in file order, <c>BZERO + BSCALE × raw</c> rounded to single once. The pixel hash is over all of it.</summary>
     public float[] Pixels { get; }
 
     public float At(int x, int y) => Pixels[y * Width + x];
@@ -208,8 +215,9 @@ public static class Fits {
     // ---- pixels ---------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Decode a primary HDU. Refuses anything that is not a 2-D image (<c>NAXIS 3</c> with <c>NAXIS3 = 1</c>
-    /// passes), more than <paramref name="maxPixels"/> pixels, or data shorter than the header says.
+    /// Decode a primary HDU: a 2-D image, or planes of one (<c>NAXIS 3</c>: one plane is a 2-D image, three a colour
+    /// camera's frame, every plane hashed in file order). Refuses anything else, more than <paramref name="maxPixels"/>
+    /// pixels, or data shorter than the header says.
     /// </summary>
     public static FitsImage Parse(ReadOnlySpan<byte> data, long maxPixels = 200_000_000) {
         var (header, offset) = ParseHeader(data);
@@ -221,8 +229,10 @@ public static class Fits {
 
         var naxis = IntKey(header, "NAXIS");
 
-        if (!(naxis == 2 || (naxis == 3 && IntKey(header, "NAXIS3") == 1))) {
-            throw new FitsException($"unsupported NAXIS {naxis}");
+        var planes = naxis == 3 ? IntKey(header, "NAXIS3") : 1;
+
+        if (!(naxis == 2 || (naxis == 3 && planes is 1 or 3))) {
+            throw new FitsException(naxis == 3 ? $"unsupported NAXIS3 {planes}" : $"unsupported NAXIS {naxis}");
         }
 
         var width = IntKey(header, "NAXIS1");
@@ -232,7 +242,7 @@ public static class Fits {
             throw new FitsException($"empty image {width}x{height}");
         }
 
-        var count = width * height;
+        var count = width * height * planes;
 
         if (count > maxPixels) {
             throw new FitsException($"image too large: {count} pixels, at most {maxPixels}");
@@ -291,7 +301,7 @@ public static class Fits {
                 break;
         }
 
-        return new FitsImage(header, (int)width, (int)height, bitpix, bzero, bscale, pixels);
+        return new FitsImage(header, (int)width, (int)height, bitpix, bzero, bscale, pixels, (int)planes);
     }
 
     // ---- the pixel hash -------------------------------------------------------------------------------
@@ -498,7 +508,7 @@ public static class Fits {
     // ---- statistics -----------------------------------------------------------------------------------
 
     /// <summary><c>median</c>, <c>sigma</c> (1.4826 × MAD), <c>min</c> and <c>max</c> of the finite pixels; NaN when none is.</summary>
-    public static ImageStats Stats(FitsImage image) => Stats(image.Pixels);
+    public static ImageStats Stats(FitsImage image) => Stats(image.FirstPlane);
 
     public static ImageStats Stats(ReadOnlySpan<float> pixels) {
         var finite = new List<double>(pixels.Length);
@@ -595,7 +605,7 @@ public static class Fits {
     /// the 0.5 % and 99.8 % percentiles through asinh (like the service's own preview; pixel equality with it
     /// is not promised).
     /// </summary>
-    public static byte[] PreviewPng(FitsImage image, int maxSide = 256) => PreviewPng<float>(image.Pixels, image.Width, image.Height, maxSide);
+    public static byte[] PreviewPng(FitsImage image, int maxSide = 256) => PreviewPng<float>(image.FirstPlane, image.Width, image.Height, maxSide);
 
     public static byte[] PreviewPng<T>(ReadOnlySpan<T> pixels, int width, int height, int maxSide = 256) where T : struct, INumber<T> {
         if (maxSide < 1) {
@@ -673,7 +683,7 @@ public static class Fits {
     }
 
     /// <summary>A preview that fits the service's cap: 256 px a side, smaller when a noisy frame compresses badly; null when even 64 px does not fit.</summary>
-    public static byte[]? PreviewWithinLimit(FitsImage image) => PreviewWithinLimit<float>(image.Pixels, image.Width, image.Height);
+    public static byte[]? PreviewWithinLimit(FitsImage image) => PreviewWithinLimit<float>(image.FirstPlane, image.Width, image.Height);
 
     public static byte[]? PreviewWithinLimit<T>(ReadOnlySpan<T> pixels, int width, int height) where T : struct, INumber<T> {
         foreach (var side in new[] { 256, 192, 128, 64 }) {

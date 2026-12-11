@@ -63,6 +63,61 @@ public class FrameSpoolTests {
     }
 
     [Test]
+    public void UnderItsFloorTheSpoolTakesNoMoreFrames() {
+        var (a, fitsA) = Frame(11);
+        var (b, fitsB) = Frame(12);
+        long free = 4 * fitsA.Length;
+        var spool = new FrameSpool(dir) { MinFreeBytes = 2 * fitsA.Length, FreeBytesForTest = () => free };
+        spool.Add(a, fitsA);
+        Assert.That(spool.BelowFloor, Is.False);
+
+        // the next frame would take the disk under its floor: not spooled, and loudly so
+        free = 2 * fitsA.Length + fitsB.Length / 2;
+        var full = Assert.Throws<SpoolFullException>(() => spool.Add(b, fitsB))!;
+        Assert.That(full.Message, Does.Contain("not spooled"));
+        Assert.That(spool.Get(b.Hash), Is.Null);
+        Assert.That(File.Exists(Path.Combine(dir, b.Hash + ".fits")), Is.False);
+        Assert.That(spool.Add(a, fitsA).Hash, Is.EqualTo(a.Hash), "a frame it holds already costs nothing");
+        free = fitsA.Length;
+        Assert.That(spool.BelowFloor, Is.True, "for the options page");
+
+        // room made: frames are taken again
+        free = 100L * fitsA.Length;
+        spool.Add(b, fitsB);
+        Assert.That(spool.Count, Is.EqualTo(2));
+        Assert.That(spool.BelowFloor, Is.False);
+    }
+
+    private sealed class Announcer : ObsServices.Core.Agent.SiteAgent {
+        public Announcer() : base("http://127.0.0.1:1", "site_x", "tca_test") {
+        }
+
+        protected override Task RunTaskAsync(ObsServices.Core.Agent.TaskHandle handle) => Task.CompletedTask;
+
+        public List<Up> Sent() {
+            var o = new List<Up>();
+
+            while (TakeOutbound() is { } next) {
+                o.Add(next);
+            }
+
+            return o;
+        }
+    }
+
+    [Test]
+    public async Task AFrameTheSpoolHasNoRoomForIsNotAnnouncedAndTheServiceIsTold() {
+        var (a, fitsA) = Frame(13);
+        var (b, fitsB) = Frame(14);
+        var agent = new Announcer { Spool = new FrameSpool(dir) { MinFreeBytes = 1L << 40 } };
+        Assert.ThrowsAsync<SpoolFullException>(() => agent.AnnounceImageAsync(a, fitsA));
+        Assert.ThrowsAsync<SpoolFullException>(() => agent.AnnounceImageAsync(b, fitsB));
+        var sent = agent.Sent();
+        Assert.That(sent.OfType<ImageCaptured>(), Is.Empty, "a frame not held is never announced");
+        Assert.That(sent.OfType<Event>().Count(e => e.Level == Level.Error && e.Message.Contains("not being shared")), Is.EqualTo(1), "told once, not every frame");
+    }
+
+    [Test]
     public void ReleaseDeletesOnlyWhatItOwns() {
         var (a, fitsA) = Frame(3);
         var (b, fitsB) = Frame(4);
@@ -93,22 +148,32 @@ public class FrameSpoolTests {
     }
 
     [Test]
-    public void TrimsUploadedFramesOverTheCapButNeverUnsentOnes() {
+    public void AFrameIsKeptUntilTheServiceReleasesItWhateverTheCap() {
         var frames = Enumerable.Range(10, 4).Select(seed => Frame(seed)).ToList();
         var size = frames[0].Fits.Length;
-        var spool = new FrameSpool(dir) { MaxBytes = size * 2, DeleteOnRelease = false };
+        var spool = new FrameSpool(dir) { MaxBytes = size * 2, DeleteOnRelease = true };
 
         foreach (var (d, f) in frames) {
             spool.Add(d, f);
         }
 
-        Assert.That(spool.Count, Is.EqualTo(4), "unsent frames are kept even over the cap");
-        spool.MarkUploaded(frames[0].Described.Hash);
-        Assert.That(spool.Count, Is.EqualTo(3), "an uploaded frame over the cap is dropped at once");
-        Assert.That(File.Exists(Path.Combine(dir, frames[0].Described.Hash + ".fits")), Is.False);
-        spool.MarkUploaded(frames[1].Described.Hash);
-        spool.MarkUploaded(frames[2].Described.Hash);
-        Assert.That(spool.Entries.Select(e => e.Hash), Is.EquivalentTo(new[] { frames[2].Described.Hash, frames[3].Described.Hash }), "the oldest uploaded go first, down to the cap");
+        foreach (var (d, _) in frames) {
+            spool.MarkUploaded(d.Hash);
+        }
+
+        // uploaded is not stored: the service releases a frame once both of its stores hold it, hours later
+        Assert.That((spool.Count, spool.OverCap), Is.EqualTo((4, true)), "nothing is dropped over the cap");
+        Assert.That(frames.All(f => File.Exists(Path.Combine(dir, f.Described.Hash + ".fits"))), Is.True);
+
+        // the service asks for one again (a store lost it): it is sent again
+        Assert.That(spool.MarkWantedAgain(frames[1].Described.Hash), Is.True);
+        Assert.That(spool.Pending.Select(e => e.Hash), Is.EqualTo(new[] { frames[1].Described.Hash }));
+        Assert.That(spool.MarkWantedAgain(frames[1].Described.Hash), Is.False, "not uploaded since");
+
+        spool.Release(frames[0].Described.Hash);
+        spool.Release(frames[2].Described.Hash);
+        Assert.That((spool.Count, spool.OverCap), Is.EqualTo((2, false)));
+        Assert.That(File.Exists(Path.Combine(dir, frames[0].Described.Hash + ".fits")), Is.False, "deleted on the release");
     }
 
     /// <summary>A service that takes chunked uploads, loses the first chunk's offset once, and verifies the file SHA-256.</summary>
