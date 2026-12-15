@@ -38,6 +38,43 @@ public static class Channels {
     public const string MountModeTracking = "tracking";
     public const string MountModeStopped = "stopped";
 
+    // ---- what a mount can do (telescope_protocol::mount): on the mount's entity, which is its instrument's ----------
+    // Declared as the values of drives and follow, the way a camera declares its binning modes; the numbers are
+    // reported like any value. What is not said is not known: the service assumes nothing, and refuses nothing by these.
+
+    /// <summary>The rate it is tracking at; its declared values are the rates it can (<see cref="MountDriveWords"/>).</summary>
+    public const string MountDrives = "drives";
+
+    /// <summary>How it follows a target that moves; its declared values are the ways it can (<see cref="MountFollowWays"/>).</summary>
+    public const string MountFollow = "follow";
+
+    /// <summary>The fastest a target may cross the sky (degrees a second, in altitude and azimuth) and still be followed without trailing; 0: it can only point again.</summary>
+    public const string MountFollowMaxRate = "follow_max_rate_deg_s";
+
+    /// <summary>How fast it slews, degrees a second, as measured.</summary>
+    public const string MountSlewRate = "slew_rate_deg_s";
+
+    /// <summary>How long it takes to settle after a slew, seconds, as measured.</summary>
+    public const string MountSettle = "settle_s";
+
+    /// <summary>A value of <see cref="MountDrives"/>: any right ascension and declination rate asked.</summary>
+    public const string DriveRates = "rates";
+
+    /// <summary>The values <see cref="MountDrives"/> may have, in the protocol's order.</summary>
+    public static readonly string[] MountDriveWords = { "sidereal", "lunar", "solar", "king", MountModeStopped, DriveRates };
+
+    /// <summary>A way to follow: stop the mount and point it again before each frame.</summary>
+    public const string FollowRepoint = "repoint";
+
+    /// <summary>A way to follow: drive the axes at the target's rates.</summary>
+    public const string FollowRates = "rates";
+
+    /// <summary>A way to follow: the mount's own satellite tracking.</summary>
+    public const string FollowNative = "native";
+
+    /// <summary>The values <see cref="MountFollow"/> may have.</summary>
+    public static readonly string[] MountFollowWays = { FollowRepoint, FollowRates, FollowNative };
+
     // ---- cameras -------------------------------------------------------------------------------
 
     /// <summary><c>idle</c> | <c>exposing &lt;filter&gt;</c> | <c>reading out</c>.</summary>

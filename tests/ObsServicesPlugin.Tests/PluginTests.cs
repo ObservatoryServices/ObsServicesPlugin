@@ -179,6 +179,15 @@ namespace ObsServicesPlugin.Tests {
             info.CanSetTrackingEnabled = true;
             Assert.That(mount.Drives, Is.EqualTo(new[] { MountDrive.Sidereal, MountDrive.Lunar, MountDrive.Stopped }));
 
+            // rates: only a driver that takes both axes' (N.I.N.A.'s Custom, which its own panel never shows)
+            info.CanSetRightAscensionRate = true;
+            Assert.That(mount.CanSetRates, Is.False);
+            info.CanSetDeclinationRate = true;
+            Assert.That(mount.CanSetRates, Is.True);
+            // (the driver's own word is logged once, whatever it leaves out)
+            Assert.That(mount.Read().Connected, Is.True);
+            Assert.That(mount.Read().Connected, Is.True);
+
             mount.SetDriveAsync(MountDrive.Stopped, default).Wait();
             mediator.Verify(m => m.SetTrackingEnabled(false));
             mount.SetDriveAsync(MountDrive.Lunar, default).Wait();

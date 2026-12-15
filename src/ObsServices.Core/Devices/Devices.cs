@@ -50,6 +50,9 @@ public static class MountDrives {
         MountDrive.Sidereal => "sidereal tracking",
         _ => drive.ToString().ToLowerInvariant() + " tracking",
     };
+
+    /// <summary>The protocol's word for a drive (a value of <see cref="Channels.MountDrives"/>).</summary>
+    public static string Word(MountDrive drive) => drive.ToString().ToLowerInvariant();
 }
 
 /// <summary>
@@ -123,6 +126,12 @@ public interface IMountDevice : IEndpointDevice {
 
     /// <summary>The drives the mount can be put in: sidereal always, stopped when its tracking can be turned off.</summary>
     IReadOnlyList<MountDrive> Drives => new[] { MountDrive.Sidereal, MountDrive.Stopped };
+
+    /// <summary>
+    /// The driver takes a right ascension and a declination rate, so the mount could track at any rate asked (said to
+    /// the service as the drive <c>rates</c>). Nothing here sets one yet.
+    /// </summary>
+    bool CanSetRates => false;
 
     /// <summary>Put the mount in a drive (it stays where it points).</summary>
     Task SetDriveAsync(MountDrive drive, CancellationToken cancellationToken) => drive switch {

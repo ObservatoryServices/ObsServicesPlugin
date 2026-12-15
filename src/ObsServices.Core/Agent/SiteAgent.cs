@@ -92,7 +92,65 @@ public abstract class SiteAgent {
 
     public string Version { get; set; } = "0.1.0";
 
+    /// <summary>What this agent can always do, said in <c>hello</c>; what depends on its devices as they are comes from <see cref="MoreCapabilities"/>.</summary>
     public List<string> Capabilities { get; } = new();
+
+    /// <summary>
+    /// What a <c>hello</c> sent now would say this agent can do: <see cref="Capabilities"/>, what its devices add as they
+    /// are now (<see cref="MoreCapabilities"/>), and the spool's and the logs' when it has them.
+    /// </summary>
+    public IReadOnlyList<string> CapabilitiesNow() {
+        var capabilities = Capabilities.ToList();
+
+        foreach (var c in MoreCapabilities()) {
+            if (!capabilities.Contains(c)) {
+                capabilities.Add(c);
+            }
+        }
+
+        if (Spool != null && !capabilities.Contains(Images.Capability)) {
+            capabilities.Add(Images.Capability);
+        }
+
+        if (Logs != null && !capabilities.Contains(Protocol.Logs.Capability)) {
+            capabilities.Add(Protocol.Logs.Capability);
+        }
+
+        return capabilities;
+    }
+
+    /// <summary>
+    /// Capabilities that depend on the devices as they are now (a mount that can follow a satellite once it connects).
+    /// Said in every <c>hello</c>, and in one sent again within a session when they grow (<see cref="HelloAgainIfGrown"/>).
+    /// </summary>
+    protected virtual IEnumerable<string> MoreCapabilities() => Array.Empty<string>();
+
+    // what this session's hello said the agent can do; null between sessions
+    private IReadOnlyList<string>? helloSaid;
+
+    /// <summary>
+    /// Say <c>hello</c> again within the session when the agent can take more than it said (a mount that connected after
+    /// the hello): the service takes a repeated hello and hands out what it held back for want of it. The whole list
+    /// goes, as it is now. A list that only shrank waits for the next session's hello, since the service has not tried
+    /// narrowing a session; what the agent can no longer do it refuses, saying why. True when a hello was queued.
+    /// </summary>
+    protected bool HelloAgainIfGrown() {
+        var now = CapabilitiesNow();
+        IReadOnlyList<string> before;
+
+        lock (gate) {
+            if (helloSaid == null || now.All(helloSaid.Contains)) {
+                return false;
+            }
+
+            before = helloSaid;
+            helloSaid = now;
+        }
+
+        _ = SendAsync(new Hello { Agent = Name, Version = Version, Protocol = ProtocolJson.Version, Capabilities = now.ToList(), Entities = Entities().ToList() });
+        Log(Level.Info, $"agent socket: said hello again, now taking {string.Join(", ", now.Except(before))} as well");
+        return true;
+    }
 
     /// <summary>How often <see cref="StateAsync"/> is published.</summary>
     public TimeSpan StateInterval { get; set; } = TimeSpan.FromSeconds(1);
@@ -406,14 +464,17 @@ public abstract class SiteAgent {
     /// it to the operator). Default: accept everything.
     /// </summary>
     protected virtual bool AcceptTask(ObservationTask task, out string? reason) {
-        if (task.Program is { } program && !Capabilities.Contains(ProgramRef.Capability(program.Format))) {
+        // (by what the agent can do now, which may be less than its hello said: a mount gone since)
+        var capabilities = CapabilitiesNow();
+
+        if (task.Program is { } program && !capabilities.Contains(ProgramRef.Capability(program.Format))) {
             reason = $"this agent does not run {program.Format} programs";
             return false;
         }
 
         // the service translates moving targets for agents that do not list the kind; one that arrives
         // untranslated is one this agent cannot follow
-        if (task.Target.Body is { } body && !Capabilities.Contains(Body.Capability(body.Kind))) {
+        if (task.Target.Body is { } body && !capabilities.Contains(Body.Capability(body.Kind))) {
             reason = $"this agent does not follow {body.Kind} targets";
             return false;
         }
@@ -861,17 +922,13 @@ public abstract class SiteAgent {
     /// </summary>
     private async Task<Outcome> SessionAsync(ClientWebSocket ws, string address, CancellationToken ct) {
         socket = ws;
-        var capabilities = Capabilities.ToList();
+        var capabilities = CapabilitiesNow();
 
-        if (Spool != null && !capabilities.Contains(Images.Capability)) {
-            capabilities.Add(Images.Capability);
+        lock (gate) {
+            helloSaid = capabilities;
         }
 
-        if (Logs != null && !capabilities.Contains(Protocol.Logs.Capability)) {
-            capabilities.Add(Protocol.Logs.Capability);
-        }
-
-        var hello = new Hello { Agent = Name, Version = Version, Protocol = ProtocolJson.Version, Capabilities = capabilities, Entities = Entities().ToList() };
+        var hello = new Hello { Agent = Name, Version = Version, Protocol = ProtocolJson.Version, Capabilities = capabilities.ToList(), Entities = Entities().ToList() };
         abandoned = null;
         await SendRawAsync(ws, hello, ct).ConfigureAwait(false);
         Heard();
@@ -957,6 +1014,11 @@ public abstract class SiteAgent {
 
             Connected.Reset();
             socket = null;
+
+            lock (gate) {
+                helloSaid = null;
+            }
+
             PruneOutbox();
 
             if (outcome == Outcome.Served) {

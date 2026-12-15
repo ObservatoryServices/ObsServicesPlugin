@@ -91,9 +91,11 @@ public class SatelliteServiceTests {
         try {
             var token = (await ServerFixture.PostAsync($"/api/sites/{siteId}/agent-tokens", new { label = "satellites" }))["token"]!.GetValue<string>();
             var agent = TestAgent.Create(ServerFixture.BaseUrl!, siteId, token, SatellitePathTests.Lat, SatellitePathTests.Lon);
-            // asks for tables, not lines, so the service's own places come down the wire
-            agent.Capabilities.Remove(Body.Capability(ObservatoryAgent.SatelliteKind));
+            // asks for tables, not lines, so the service's own places come down the wire: a mount whose tracking cannot be
+            // turned off does not follow satellites itself
+            agent.Mount.Drives = new[] { MountDrive.Sidereal };
             agent.Capabilities.Add(Body.Capability("ephemeris"));
+            Assert.That(agent.CapabilitiesNow(), Does.Not.Contain("target:tle"));
             var taken = new List<ObservationTask>();
             agent.TakeTask = handle => {
                 lock (taken) taken.Add(handle.Task);
@@ -170,7 +172,7 @@ public class SatelliteServiceTests {
         try {
             var token = (await ServerFixture.PostAsync($"/api/sites/{siteId}/agent-tokens", new { label = "satellites" }))["token"]!.GetValue<string>();
             var agent = TestAgent.Create(ServerFixture.BaseUrl!, siteId, token, SatellitePathTests.Lat, SatellitePathTests.Lon, spoolDir: spoolDir);
-            Assert.That(agent.Capabilities, Does.Contain("target:tle"), "the agent follows satellites itself");
+            Assert.That(agent.CapabilitiesNow(), Does.Contain("target:tle"), "the agent follows satellites itself");
             using var runCts = new CancellationTokenSource();
             var runner = agent.RunAsync(runCts.Token);
 
@@ -271,6 +273,123 @@ public class SatelliteServiceTests {
             }
         } finally {
             await ServerFixture.DeleteAsync($"/api/sites/{siteId}");
+        }
+    }
+
+    [Test]
+    public async Task AMountSaysWhatItCanDoAndIsHandedSatellitesOnceItCanFollowOne() {
+        var siteId = "sat-" + Guid.NewGuid().ToString("N")[..8];
+        await ServerFixture.PostAsync("/api/sites", new {
+            id = siteId,
+            name = "Satellite site",
+            from_assembly = "observatory",
+            location = new { lat_deg = SatellitePathTests.Lat, lon_deg = SatellitePathTests.Lon, elevation_m = SatellitePathTests.Elevation },
+        });
+
+        try {
+            var token = (await ServerFixture.PostAsync($"/api/sites/{siteId}/agent-tokens", new { label = "satellites" }))["token"]!.GetValue<string>();
+            var agent = TestAgent.Create(ServerFixture.BaseUrl!, siteId, token, SatellitePathTests.Lat, SatellitePathTests.Lon);
+            agent.StateInterval = TimeSpan.FromMilliseconds(200);
+            agent.Mount.Connected = false;
+            agent.Mount.Drives = new[] { MountDrive.Sidereal, MountDrive.Lunar, MountDrive.Stopped };
+            agent.Mount.CanSetRates = true;
+            var taken = new List<ObservationTask>();
+            agent.TakeTask = handle => {
+                lock (taken) taken.Add(handle.Task);
+                return Task.CompletedTask;
+            };
+            Assert.That(agent.CapabilitiesNow(), Does.Not.Contain("target:tle"), "a mount not connected follows nothing");
+            using var runCts = new CancellationTokenSource();
+            var runner = agent.RunAsync(runCts.Token);
+
+            try {
+                await agent.Connected.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
+                var mount = agent.Binding.MountEntity!;
+                var now = Timestamp.Now();
+                var geo = Satellites.Geostationary(90031, now - 3600, SatellitePathTests.Lon + 5);
+                var geoTask = await PostSatelliteAsync(siteId, agent, 90031, "geostationary", geo, now, now + 600);
+                await Task.Delay(1500);
+
+                lock (taken) {
+                    Assert.That(taken, Is.Empty, "held back while the agent says it cannot follow a satellite");
+                }
+
+                var before = await EntityAsync(siteId, mount);
+                Assert.That((Values(before, Channels.MountDrives), Values(before, Channels.MountFollow)), Is.EqualTo((Array.Empty<string>(), Array.Empty<string>())), "nothing said of a mount not connected");
+
+                // the mount connects: a hello again says target:tle, and the service hands the satellite over
+                agent.Mount.Connected = true;
+                await UntilAsync(() => {
+                    lock (taken) return Task.FromResult(taken.Any(t => t.Id == geoTask));
+                }, "the satellite handed over once the mount could follow it");
+
+                // what it can do, declared on the mount's entity, which is the instrument's
+                JsonNode declared = null!;
+                await UntilAsync(async () => Values(declared = await EntityAsync(siteId, mount), Channels.MountFollow).Length > 0, "the mount's ways to follow declared");
+                Assert.That(Values(declared, Channels.MountDrives), Is.EqualTo(new[] { "sidereal", "lunar", "stopped", "rates" }));
+                Assert.That(Values(declared, Channels.MountFollow), Is.EqualTo(new[] { "repoint" }));
+                Assert.That(Values(declared, Channels.MountMode), Does.Contain(Channels.MountModeStopped));
+
+                // and reported: it can only point again; nothing measured yet, so no slewing speed or settling time
+                JsonNode latest = null!;
+                await UntilAsync(async () => (latest = (await ServerFixture.GetAsync($"/api/sites/{siteId}/state"))["latest"]!)[Channels.Channel(mount, Channels.MountFollowMaxRate)] != null, "the follow limit reported");
+                Assert.That(latest[Channels.Channel(mount, Channels.MountFollowMaxRate)]!.GetValue<double>(), Is.EqualTo(0.0));
+                Assert.That((latest[Channels.Channel(mount, Channels.MountSlewRate)], latest[Channels.Channel(mount, Channels.MountSettle)]), Is.EqualTo(((JsonNode?)null, (JsonNode?)null)));
+
+                // a pass that crosses the sky is queued all the same, with a warning that it will trail
+                var leo = Satellites.Overhead(90032, now + 1500, SatellitePathTests.Lat, SatellitePathTests.Lon);
+                await PostSatelliteAsync(siteId, agent, 90032, "low orbit", leo, now + 1200, now + 1800);
+                var events = (await ServerFixture.GetAsync($"/api/sites/{siteId}/state"))["events"]!.AsArray().Select(e => e!["message"]!.GetValue<string>()).ToList();
+                TestContext.Out.WriteLine(string.Join("\n", events));
+                Assert.That(events, Has.Some.Contains("`low orbit`").And.Contains("can only point again"));
+                Assert.That(events, Has.None.Contains("`geostationary` crosses"));
+
+                // a mount whose tracking cannot be turned off: not stopped among its modes, and no way to follow (the
+                // declaration says no follow; the service's entity view keeps what a session once said until its next hello)
+                agent.Mount.Drives = new[] { MountDrive.Sidereal };
+                await UntilAsync(async () => !Values(declared = await EntityAsync(siteId, mount), Channels.MountMode).Contains(Channels.MountModeStopped), "the mount's modes said again");
+                Assert.That(Values(declared, Channels.MountDrives), Is.EqualTo(new[] { "sidereal", "rates" }));
+                Assert.That(agent.CapabilitiesNow(), Does.Not.Contain("target:tle"));
+                var target = new Target { Name = "geostationary", Body = new Body { Kind = "tle", NoradId = 90031, Line1 = geo.Line1, Line2 = geo.Line2 } };
+                Assert.That(agent.SatellitePathOf(target, out var why), Is.Null);
+                Assert.That(why, Does.Contain("cannot be turned off"));
+            } finally {
+                runCts.Cancel();
+                await runner.WaitAsync(TimeSpan.FromSeconds(10)).ContinueWith(_ => { });
+            }
+        } finally {
+            await ServerFixture.DeleteAsync($"/api/sites/{siteId}");
+        }
+    }
+
+    private static async Task<string> PostSatelliteAsync(string siteId, TestAgent agent, long norad, string name, (string Line1, string Line2) lines, double earliest, double latest) {
+        var record = await ServerFixture.PostAsync($"/api/sites/{siteId}/tasks", new {
+            name,
+            instrument = agent.Binding.InstrumentId,
+            target = new { name, ra_deg = 0.0, dec_deg = 0.0, body = new { kind = "tle", norad_id = norad, line1 = lines.Line1, line2 = lines.Line2 } },
+            sequence = new[] { new { filter = "L", seconds = 1, count = 1 } },
+            constraints = new { earliest, latest, min_altitude_deg = 0.0 },
+        });
+        return record["task"]!["id"]!.GetValue<string>();
+    }
+
+    private static async Task<JsonNode> EntityAsync(string siteId, string id) =>
+        (await ServerFixture.GetAsync($"/api/sites/{siteId}/entities"))["entities"]!.AsArray().First(e => e!["id"]!.GetValue<string>() == id)!;
+
+    /// <summary>The values a property of an entity may have, as the service has them (none when it lists none).</summary>
+    private static string[] Values(JsonNode entity, string property) =>
+        entity["properties"]!.AsArray().FirstOrDefault(p => p!["name"]!.GetValue<string>() == property)?["values"]?.AsArray().Select(v => v!.GetValue<string>()).ToArray() ?? Array.Empty<string>();
+
+    private static async Task UntilAsync(Func<Task<bool>> done, string what) {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+
+        while (!await done()) {
+            if (DateTime.UtcNow > deadline) {
+                Assert.Fail($"not within 10 s: {what}");
+            }
+
+            await Task.Delay(150);
         }
     }
 

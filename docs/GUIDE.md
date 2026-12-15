@@ -115,7 +115,10 @@ A **satellite** (a task whose target is a satellite's element lines) is followed
 - Each frame records where the satellite was and how much it smeared.
 
 Set the site's latitude, longitude and elevation in N.I.N.A.'s options: the plugin places the satellite from
-them. The README's *Satellites* section has the details.
+them. The service hands satellites only to a plugin whose mount is connected and can turn its tracking off; until
+then they wait at the service. The service also shows what the mount can do (its tracking rates, how it follows)
+and warns when a pass will trail. To see what the mount's driver says it can do, look for the
+`[ObsServices] mount …` line in N.I.N.A.'s log after connecting it. The README's *Satellites* section has the details.
 
 ## 5. What a request can ask for
 

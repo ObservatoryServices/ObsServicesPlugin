@@ -275,6 +275,27 @@ element lines (not a table of places, not a fixed place). The plugin propagates 
 `sgp4` crate the service uses, checked against that crate's verification set. It places the satellite from where
 N.I.N.A.'s profile says the site is (Options › General › Astrometry: latitude, longitude, elevation), so set those right.
 
+`target:tle` is said only while the mount can follow: it is connected, its driver can turn tracking off, and the
+profile gives the site's place. A mount that connects after the agent does is said in a `hello` sent again, and the
+service then hands over the satellites it held back. When the mount can no longer follow (it disconnected, or its
+driver cannot stop), the next connection's `hello` leaves `target:tle` out. Until then, a satellite that arrives is
+refused, with the reason.
+
+**What the mount can do** goes to the service on the mount's entity, which is its instrument's, as the service's
+`telescope_protocol::mount` has it:
+- **declared** once the mount is connected, as the values of `drives` (`sidereal`, `lunar`, `solar`, `king`,
+  `stopped`, and `rates` when the driver takes both a right ascension and a declination rate) and `follow` (`repoint`,
+  stop and point again, while the mount can stop). The `mode` values leave out `stopped` for a mount whose tracking
+  cannot be turned off.
+- **reported** with the mount's state: `follow_max_rate_deg_s` 0 (stopping and pointing again holds only what does not
+  cross the sky); `slew_rate_deg_s` and `settle_s` once the follower has measured them, never its first guesses.
+  What it learns is kept for the mount across targets, and starts again for another driver.
+
+The service never refuses work by these: a pass faster than the mount follows is queued with a warning that it will
+trail. The driver's own flags are never sent. N.I.N.A.'s log gets one line for them when the mount connects
+(`[ObsServices] mount …: tracking modes …; can set right ascension rate …`), which is also how to tell whether a
+driver takes custom rates: N.I.N.A.'s own panel never shows its Custom mode.
+
 - **One follower for anything that moves.** It measures how fast the target moves against each drive the mount has:
   sidereal; the driver's lunar, solar and King rates; and stopped, when the driver can turn tracking off. It puts the
   mount in the drive the target moves least under. A geostationary satellite hangs over the site, so its drive is
