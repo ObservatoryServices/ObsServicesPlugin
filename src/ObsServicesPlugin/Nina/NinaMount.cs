@@ -1,5 +1,6 @@
 using NINA.Astrometry;
 using NINA.Core.Model;
+using NINA.Core.Utility;
 using NINA.Equipment.Interfaces;
 using NINA.Equipment.Interfaces.Mediator;
 using NINA.Profile.Interfaces;
@@ -105,9 +106,11 @@ public sealed class NinaMount : IMountDevice {
         }
     }
 
-    public Task SetDriveAsync(MountDrive to, CancellationToken cancellationToken) {
+    public async Task SetDriveAsync(MountDrive to, CancellationToken cancellationToken) {
+        // N.I.N.A. answers SetTrackingEnabled with the mount's tracking afterwards (false once it has stopped), and
+        // SetTrackingMode with whether the mode took
         var ok = to switch {
-            MountDrive.Stopped => telescope.SetTrackingEnabled(false),
+            MountDrive.Stopped => !telescope.SetTrackingEnabled(false),
             MountDrive.Lunar => telescope.SetTrackingMode(TrackingMode.Lunar),
             MountDrive.Solar => telescope.SetTrackingMode(TrackingMode.Solar),
             MountDrive.King => telescope.SetTrackingMode(TrackingMode.King),
@@ -122,7 +125,26 @@ public sealed class NinaMount : IMountDevice {
             offSidereal = to != MountDrive.Sidereal;
         }
 
-        return Task.CompletedTask;
+        await UntilReportedAsync(to != MountDrive.Stopped, cancellationToken);
+    }
+
+    /// <summary>
+    /// N.I.N.A.'s readings are a snapshot taken every polling interval, and a slew waits for a fresh one but a change of
+    /// tracking does not: wait (three intervals at most) for one that shows it, so the reading after it is not taken for
+    /// the mount having left its drive.
+    /// </summary>
+    private async Task UntilReportedAsync(bool tracking, CancellationToken cancellationToken) {
+        var poll = profiles?.ActiveProfile?.ApplicationSettings?.DevicePollingInterval ?? 2.0;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Max(3.0, 3 * poll));
+
+        while (telescope.GetInfo() is { Connected: true } info && info.TrackingEnabled != tracking) {
+            if (DateTime.UtcNow > deadline) {
+                Logger.Warning($"[ObsServices] the mount was set {(tracking ? "tracking" : "stopped")}, but N.I.N.A. still reports it {(tracking ? "stopped" : "tracking")}");
+                return;
+            }
+
+            await Task.Delay(50, cancellationToken);
+        }
     }
 
     public async Task SlewAsync(double raJ2000Deg, double decJ2000Deg, CancellationToken cancellationToken) {

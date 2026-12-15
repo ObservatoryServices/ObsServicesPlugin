@@ -34,6 +34,8 @@ public sealed class NinaFrameSource : IDisposable {
     private readonly SemaphoreSlim worker = new(1, 1);
     private int queued;
     private bool warnedNoFlatArray;
+    // header cards already said to have been spelled in ASCII (a target's name, a device's), each said once
+    private readonly HashSet<string> folded = new();
 
     /// <param name="slotFor">For a frame without a stamped slot: the slot marked for the exposure that started at the given unix time, if a sequencer instruction was running one.</param>
     public NinaFrameSource(IImageSaveMediator imageSave, Func<NinaSiteAgent?> agent, Func<FrameSharing> sharing, Func<double, (string TaskId, int Index, int Attempt)?>? slotFor = null) {
@@ -145,6 +147,19 @@ public sealed class NinaFrameSource : IDisposable {
             using (var ms = new MemoryStream(width * height * 2 + 8 * FITS.BLOCKSIZE)) {
                 fits.Write(ms);
                 bytes = ms.ToArray();
+            }
+
+            // N.I.N.A. writes names as ISO-8859-1, and FITS (and the service) take ASCII only: the copy shared is spelled
+            // in ASCII (the user's own file is left as N.I.N.A. wrote it)
+            var changed = Fits.AsciiHeader(bytes);
+            List<string> news;
+
+            lock (folded) {
+                news = changed.Where(folded.Add).ToList();
+            }
+
+            if (news.Count > 0) {
+                Logger.Warning($"[ObsServices] header card{(news.Count > 1 ? "s" : "")} {string.Join(", ", news)} had characters FITS does not allow; the copy shared with the service spells them in ASCII");
             }
 
             var hash = await a.AnnounceFrameAsync(flat, width, height, bytes, info);

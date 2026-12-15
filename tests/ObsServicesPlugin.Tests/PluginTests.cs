@@ -169,8 +169,9 @@ namespace ObsServicesPlugin.Tests {
             var mediator = new Mock<ITelescopeMediator>();
             var info = new TelescopeInfo { Connected = true, TrackingModes = new List<NINA.Equipment.Interfaces.TrackingMode> { NINA.Equipment.Interfaces.TrackingMode.Sidereal, NINA.Equipment.Interfaces.TrackingMode.Lunar, NINA.Equipment.Interfaces.TrackingMode.Stopped } };
             mediator.Setup(m => m.GetInfo()).Returns(() => info);
-            mediator.Setup(m => m.SetTrackingEnabled(It.IsAny<bool>())).Returns(true);
-            mediator.Setup(m => m.SetTrackingMode(It.IsAny<NINA.Equipment.Interfaces.TrackingMode>())).Returns(true);
+            // as N.I.N.A. answers: SetTrackingEnabled with the tracking afterwards, SetTrackingMode with whether it took
+            mediator.Setup(m => m.SetTrackingEnabled(It.IsAny<bool>())).Returns<bool>(on => info.TrackingEnabled = on);
+            mediator.Setup(m => m.SetTrackingMode(It.IsAny<NINA.Equipment.Interfaces.TrackingMode>())).Callback(() => info.TrackingEnabled = true).Returns(true);
             mediator.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
             var mount = new NinaMount(mediator.Object);
 
@@ -190,6 +191,26 @@ namespace ObsServicesPlugin.Tests {
             // a slew of date goes to N.I.N.A. as JNOW, untouched
             mount.SlewOfDateAsync(120, -6, default).Wait();
             mediator.Verify(m => m.SlewToCoordinatesAsync(It.Is<Coordinates>(c => c.Epoch == Epoch.JNOW && Math.Abs(c.RADegrees - 120) < 1e-9 && Math.Abs(c.Dec + 6) < 1e-9), It.IsAny<CancellationToken>()));
+        }
+
+        [Test]
+        public void StoppingWaitsForNinaToSayItHasAndFailsOnlyWhenTheMountStillTracks() {
+            var mediator = new Mock<ITelescopeMediator>();
+            var info = new TelescopeInfo { Connected = true, TrackingEnabled = true, CanSetTrackingEnabled = true };
+            mediator.Setup(m => m.GetInfo()).Returns(() => info);
+            // the driver stops at once (N.I.N.A. answers false: not tracking); its snapshot says so a poll later
+            mediator.Setup(m => m.SetTrackingEnabled(false)).Returns(false).Callback(() => Task.Delay(300).ContinueWith(_ => info.TrackingEnabled = false));
+            var mount = new NinaMount(mediator.Object);
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            mount.SetDriveAsync(MountDrive.Stopped, default).Wait();
+            Assert.That(watch.ElapsedMilliseconds, Is.GreaterThanOrEqualTo(250), "returned once the reading shows it");
+            Assert.That(mount.Read().State, Is.EqualTo(MountState.Stopped));
+
+            // a driver that ignores it: N.I.N.A. answers true, still tracking
+            info.TrackingEnabled = true;
+            mediator.Setup(m => m.SetTrackingEnabled(false)).Returns(true);
+            Assert.ThrowsAsync<InvalidOperationException>(() => mount.SetDriveAsync(MountDrive.Stopped, default));
         }
 
         [Test]

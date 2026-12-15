@@ -196,7 +196,7 @@ public class FollowerTests {
         var first = await follower.ReadyAsync(10, CancellationToken.None);
         Assert.That(first.OffArcsec, Is.LessThan(30));
         Assert.That(mount.Slews, Is.InRange(2, 4), "acquired in a few tries");
-        Assert.That(follower.Costs.SettleSeconds, Is.EqualTo(12.2).Within(1), "settling (and setting the drive) learned from the short correction");
+        Assert.That(follower.Costs.SettleSeconds, Is.EqualTo(12.0).Within(0.5), "settling learned from the short correction");
 
         // later re-points land first time
         mount.Now += 600;

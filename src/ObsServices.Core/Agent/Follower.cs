@@ -210,8 +210,9 @@ public sealed class Follower {
         // the mount tracks the stars until the drive is set, then its pointing runs at the drive's rate
         var aimRa = Astro.Wrap360(then.RaDateDeg - MountDrives.RaRateDegPerSec(drive) * (tMid - driveAt));
         await mount.SlewOfDateAsync(aimRa, then.DecDateDeg, cancellationToken).ConfigureAwait(false);
-        await mount.SetDriveAsync(drive, cancellationToken).ConfigureAwait(false);
+        // the drive takes as it is asked for; a host may take a while longer to say so (N.I.N.A.: a polling interval)
         var took = clock() - start;
+        await mount.SetDriveAsync(drive, cancellationToken).ConfigureAwait(false);
 
         // a short re-point teaches what settling costs; a long one, how fast the mount slews
         if (distance < 1.0) {
