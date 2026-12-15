@@ -94,7 +94,7 @@ public static class Fits {
 
             foreach (var b in raw) {
                 if (b > 127) {
-                    throw new FitsException("non-ASCII header card");
+                    throw new FitsException($"non-ASCII header card {Encoding.Latin1.GetString(raw[..8]).TrimEnd()}");
                 }
             }
 
@@ -127,6 +127,49 @@ public static class Fits {
 
         return (header, (pos + Block - 1) / Block * Block);
     }
+
+    /// <summary>
+    /// Spell in ASCII, in place, the header cards a writer put other characters in (N.I.N.A. writes ISO-8859-1: an
+    /// accented letter, a degree sign or a non-breaking space in a target's or a device's name is a byte FITS does not
+    /// allow, and the service refuses the file). Each byte becomes one, so the cards keep their columns: a letter its
+    /// unaccented self, <c>°</c> <c>d</c>, <c>·</c> <c>.</c>, <c>×</c> <c>x</c>, a non-breaking space a space, anything
+    /// else <c>?</c>; never a quote, so a string's value still ends where it did. Returns the keywords of the cards
+    /// changed; the data is not touched.
+    /// </summary>
+    public static IReadOnlyList<string> AsciiHeader(Span<byte> fits) {
+        var changed = new List<string>();
+
+        for (var pos = 0; fits.Length - pos >= Card; pos += Card) {
+            var card = fits.Slice(pos, Card);
+
+            if (card.StartsWith("END"u8) && card[3..].TrimEnd((byte)' ').IsEmpty) {
+                break;
+            }
+
+            var touched = false;
+
+            for (var i = 0; i < Card; i++) {
+                if (card[i] > 127) {
+                    card[i] = (byte)Latin1Fold[card[i] - 128];
+                    touched = true;
+                }
+            }
+
+            if (touched) {
+                changed.Add(Encoding.ASCII.GetString(card[..8]).TrimEnd());
+            }
+        }
+
+        return changed;
+    }
+
+    // ISO-8859-1 0x80-0xFF, one ASCII character each: the C1 controls, then U+00A0 (no-break space) to U+00FF
+    internal static readonly string Latin1Fold =
+        "????????????????????????????????" +
+        " !cL$Y|S\"ca<--r-" +
+        "d+23`uP.,1o>????" +
+        "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTs" +
+        "aaaaaaaceeeeiiiidnooooo/ouuuuyty";
 
     /// <summary>The value of a <c>KEY = value / comment</c> card.</summary>
     private static JsonNode? ParseValue(string field, string key) {
