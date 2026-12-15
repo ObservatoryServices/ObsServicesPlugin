@@ -1,6 +1,7 @@
 using ObsServices.Core.Devices;
 using ObsServices.Core.Imaging;
 using ObsServices.Core.Protocol;
+using ObsServices.Core.Sky;
 
 namespace ObsServices.Core.Agent;
 
@@ -28,7 +29,8 @@ public sealed class ObservatoryAgentOptions {
     /// <summary>
     /// A task whose target lies within this of where the mount already tracks is not slewed to again: requests hand
     /// an instrument many short tasks on one target, and a fresh slew per task costs settling time (and a guider
-    /// its lock) for nothing. Arcminutes; 0 slews every time.
+    /// its lock) for nothing. Arcminutes; 0 slews every time. A followed target (a satellite) is re-pointed before a
+    /// frame when it would be further than this from the mount at mid-exposure (1′ when this is 0).
     /// </summary>
     public double SlewToleranceArcmin { get; set; } = 1.0;
 
@@ -54,11 +56,14 @@ public class ObservatoryAgent : SiteAgent {
     private readonly SemaphoreSlim instrument = new(1, 1);
     private readonly object gate = new();
     private (double Ra, double Dec)? target;
+    private ISkyPath? followedPath;
+    private Follower? follower;
 
     public ObservatoryAgent(string baseUrl, string siteId, string token, IDeviceSet devices, ObservatoryAgentOptions? options = null) : base(baseUrl, siteId, token) {
         this.devices = devices;
         this.options = options ?? new ObservatoryAgentOptions();
-        Capabilities.AddRange(new[] { "mount", "camera", "roof", Endpoint.Capability });
+        // satellites are followed here, from their element lines: the service hands them only to an agent that says so
+        Capabilities.AddRange(new[] { "mount", "camera", "roof", Endpoint.Capability, Body.Capability(SatelliteKind) });
 
         if (devices.Sequencer != null) {
             Capabilities.AddRange(devices.Sequencer.Formats.Select(ProgramRef.Capability));
@@ -89,10 +94,22 @@ public class ObservatoryAgent : SiteAgent {
     /// </summary>
     public string? CameraEntity => Binding.CameraEntity ?? (devices.Camera != null ? DeviceId(FallbackCameraDevice) : null);
 
-    /// <summary>The J2000 target the mount was last asked to point at, for the aim reticle.</summary>
+    /// <summary>The J2000 target the mount was last asked to point at, for the aim reticle. Any new aim ends following.</summary>
     public (double Ra, double Dec)? CurrentTarget {
-        get { lock (gate) return target; }
-        private set { lock (gate) target = value; }
+        get {
+            lock (gate) return target;
+        }
+        private set {
+            lock (gate) {
+                target = value;
+                followedPath = null;
+            }
+        }
+    }
+
+    /// <summary>The path of the moving target a task follows, while one does; the aim reticle is its place.</summary>
+    public ISkyPath? FollowedPath {
+        get { lock (gate) return followedPath; }
     }
 
     protected override async Task OnManifestAsync(Manifest manifest, CancellationToken cancellationToken) {
@@ -602,7 +619,12 @@ public class ObservatoryAgent : SiteAgent {
             _ => Channels.MountModeStopped,
         });
 
-        if (CurrentTarget is { } t && mount.AltitudeDeg != null && mount.State is MountState.Tracking or MountState.Slewing) {
+        if (FollowedPath is { } path && mount.State != MountState.Parked) {
+            // the aim reticle on a followed target: where it is now, whatever the mount is doing to stay on it
+            var place = path.At(Timestamp.Now());
+            m.Set(entity, Channels.MountTargetAltDeg, place.AltDeg);
+            m.Set(entity, Channels.MountTargetAzDeg, place.AzDeg);
+        } else if (CurrentTarget is { } t && mount.AltitudeDeg != null && mount.State is MountState.Tracking or MountState.Slewing) {
             // the aim reticle: where the mount was told to look (its own alt/az while tracking)
             m.Set(entity, Channels.MountTargetAltDeg, mount.AltitudeDeg.Value);
 
@@ -659,6 +681,10 @@ public class ObservatoryAgent : SiteAgent {
             return false;
         }
 
+        if (task.Target.Body is { Kind: SatelliteKind } && SatellitePathOf(task.Target, out reason) == null) {
+            return false;
+        }
+
         return base.AcceptTask(task, out reason);
     }
 
@@ -701,12 +727,17 @@ public class ObservatoryAgent : SiteAgent {
                 await mount.UnparkAsync(ct).ConfigureAwait(false);
             }
 
-            CurrentTarget = (task.Target.RaDeg, task.Target.DecDeg);
+            // a satellite is followed frame by frame; anything else is slewed to once and tracked
+            var followed = task.Target.Body is { Kind: SatelliteKind } ? await BeginFollowingAsync(handle, ct).ConfigureAwait(false) : null;
 
-            if (AlreadyOn(mount.Read(), task.Target.RaDeg, task.Target.DecDeg) is { } offset) {
+            if (followed != null) {
+                // pointed before each frame below
+            } else if (AlreadyOn(mount.Read(), task.Target.RaDeg, task.Target.DecDeg) is { } offset) {
+                CurrentTarget = (task.Target.RaDeg, task.Target.DecDeg);
                 Log(Level.Info, $"task {task.Id}: already on {task.Target.Name} ({offset * 60:0.0}' off), not slewing");
                 await handle.ProgressAsync(0.0, $"already on {task.Target.Name}, not slewing").ConfigureAwait(false);
             } else {
+                CurrentTarget = (task.Target.RaDeg, task.Target.DecDeg);
                 await handle.ProgressAsync(0.0, $"slewing to {task.Target.Name}").ConfigureAwait(false);
                 await mount.SlewAsync(task.Target.RaDeg, task.Target.DecDeg, ct).ConfigureAwait(false);
 
@@ -737,7 +768,9 @@ public class ObservatoryAgent : SiteAgent {
                 await SelectFilterAsync(handle, frame.FilterFor(Binding.FilterWheelEntity), ct).ConfigureAwait(false);
                 await handle.ProgressAsync(done / total, $"exposing {frame.Filter} {frame.Seconds:0.#}s ({i + 1}/{frames.Count})").ConfigureAwait(false);
                 var (binning, roi) = await CheckCameraAsksAsync(handle, camera, frame.Binning, frame.Roi).ConfigureAwait(false);
-                var request = new ExposureRequest(frame.Seconds, frame.Filter, task.Target.Name, task.Target.RaDeg, task.Target.DecDeg, task.Id, task.Name, i, frames.Count, handle.Attempt, binning, roi, frame.Gain, frame.Offset);
+                var place = followed != null ? await ReadyFrameAsync(handle, followed, frame.Seconds, ct).ConfigureAwait(false) : null;
+                var (ra, dec) = place is { Middle: var mid } ? (mid.RaJ2000Deg, mid.DecJ2000Deg) : (task.Target.RaDeg, task.Target.DecDeg);
+                var request = new ExposureRequest(frame.Seconds, frame.Filter, task.Target.Name, ra, dec, task.Id, task.Name, i, frames.Count, handle.Attempt, binning, roi, frame.Gain, frame.Offset, place?.Cards);
                 await camera.ExposeAsync(request, ct).ConfigureAwait(false);
                 done += frame.Seconds;
                 taken++;
@@ -745,6 +778,7 @@ public class ObservatoryAgent : SiteAgent {
                 await handle.ProgressAsync(done / total, $"{taken}/{frames.Count} exposures").ConfigureAwait(false);
             }
         } finally {
+            EndFollowing();
             instrument.Release();
         }
     }
@@ -785,9 +819,12 @@ public class ObservatoryAgent : SiteAgent {
         var have = task.Have.Where(i => i >= 0 && i < frames.Count).ToHashSet();
         var exposures = frames.Select((f, i) => new PlannedExposure(i, f.Seconds, f.FilterFor(Binding.FilterWheelEntity), f.Binning, f.Gain, f.Offset, f.ReadoutMode, f.Roi)).Where(p => !have.Contains(p.Index)).ToList();
         var reading = mount?.Read();
-        var needsSlew = exposures.Count > 0 && (reading == null || AlreadyOn(reading, task.Target.RaDeg, task.Target.DecDeg) == null);
-        var offArcmin = reading is { RightAscensionJ2000Deg: { } mra, DeclinationJ2000Deg: { } mdec } ? Astro.SeparationDeg(mra, mdec, task.Target.RaDeg, task.Target.DecDeg) * 60 : (double?)null;
+        // a satellite is not acquired by the host: the agent follows it before each frame (BeginFollowingAsync, ReadyFrameAsync)
+        var path = task.Target.Body is { Kind: SatelliteKind } ? SatellitePathOf(task.Target, out var why) ?? throw new InvalidOperationException(why) : null;
+        var needsSlew = path == null && exposures.Count > 0 && (reading == null || AlreadyOn(reading, task.Target.RaDeg, task.Target.DecDeg) == null);
+        var offArcmin = path == null && reading is { RightAscensionJ2000Deg: { } mra, DeclinationJ2000Deg: { } mdec } ? Astro.SeparationDeg(mra, mdec, task.Target.RaDeg, task.Target.DecDeg) * 60 : (double?)null;
         return new TaskPlan(task.Id, task.Name, task.Target.Name, task.Target.RaDeg, task.Target.DecDeg, needsSlew, handle.Attempt, frames.Count, have.Count, exposures) {
+            Path = path,
             MountState = reading?.State,
             MountOffArcmin = offArcmin,
             RotationDeg = task.Target.RotationDeg,
@@ -805,6 +842,134 @@ public class ObservatoryAgent : SiteAgent {
 
         var off = Astro.SeparationDeg(ra, dec, raJ2000Deg, decJ2000Deg);
         return off * 60 <= options.SlewToleranceArcmin ? off : null;
+    }
+
+    // ---- followed targets: satellites ---------------------------------------------------------------
+
+    /// <summary>The body kind this agent follows itself: an Earth satellite, by its element lines (<c>target:tle</c>).</summary>
+    public const string SatelliteKind = "tle";
+
+    /// <summary>A satellite's path over the site from its element lines, or null with the reason this agent cannot follow it.</summary>
+    public ISkyPath? SatellitePathOf(Target target, out string? reason) {
+        var body = target.Body;
+
+        if (body is not { Kind: SatelliteKind }) {
+            reason = $"{target.Name} is not a satellite";
+            return null;
+        }
+
+        if (devices.Mount is not { } mount) {
+            reason = "this agent has no mount to follow a satellite with";
+            return null;
+        }
+
+        if (mount.Location is not { } site) {
+            reason = "the mount does not know where it stands (the site's latitude, longitude and elevation), so a satellite cannot be placed";
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(body.Line1) || string.IsNullOrWhiteSpace(body.Line2)) {
+            reason = $"satellite {body.NoradId} arrived without its element lines";
+            return null;
+        }
+
+        try {
+            var tle = Tle.Parse(body.Line1, body.Line2);
+
+            if (body.NoradId is { } norad && norad != tle.NoradId) {
+                reason = $"the element lines are for NORAD {tle.NoradId}, not {norad}";
+                return null;
+            }
+
+            var path = new SatellitePath(tle, site);
+            path.At(Timestamp.Now());
+            reason = null;
+            return path;
+        } catch (Exception e) when (e is FormatException or Sgp4Exception or ArgumentException) {
+            reason = $"satellite {body.NoradId}: {e.Message}";
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Start following a task's satellite: wait for it to rise above the task's minimum altitude (failing if it does
+    /// not before the task's latest), then hand back what each frame is readied with. The mount is pointed by
+    /// <see cref="ReadyFrameAsync"/>, before every frame; the follower of the satellite before is kept when it is the
+    /// same one, so what it learned of this mount and where it left it carry over. Call <see cref="EndFollowing"/> after.
+    /// </summary>
+    public async Task<FollowedTask> BeginFollowingAsync(TaskHandle handle, CancellationToken cancellationToken) {
+        var task = handle.Task;
+        var path = SatellitePathOf(task.Target, out var why) ?? throw new InvalidOperationException(why);
+        var mount = BoundMount ?? throw new InvalidOperationException("this agent's mount is bound to no instrument of the site");
+        var minAltitude = task.Constraints.MinAltitudeDeg ?? 0.0;
+        Follower following;
+
+        lock (gate) {
+            if (follower is { } before && before.Mount == mount && before.Path is SatellitePath was && path is SatellitePath now && was.Tle.NoradId == now.Tle.NoradId) {
+                before.Follow(path);
+                following = before;
+            } else {
+                following = follower = new Follower(mount, path, options.SlewToleranceArcmin * 60);
+            }
+        }
+
+        var start = Timestamp.Now();
+
+        if (path.At(start).AltDeg < minAltitude) {
+            var latest = task.Constraints.Latest is { } l && l > start ? l : start + 6 * 3600;
+            var rises = following.RisesAt(start, latest, minAltitude)
+                ?? throw new InvalidOperationException($"{path.Describe} does not rise above {minAltitude:0.#}° before {DateTimeOffset.FromUnixTimeSeconds((long)latest).UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC");
+            await handle.ProgressAsync(0.0, $"waiting {rises - start:0} s for {path.Describe} to rise above {minAltitude:0.#}°").ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromSeconds(Math.Max(0, rises - Timestamp.Now())), cancellationToken).ConfigureAwait(false);
+        }
+
+        var risen = path.At(Timestamp.Now());
+        CurrentTarget = (risen.RaJ2000Deg, risen.DecJ2000Deg);
+
+        lock (gate) {
+            followedPath = path;
+        }
+
+        await handle.ProgressAsync(0.0, $"following {task.Target.Name} ({path.Describe})").ConfigureAwait(false);
+        return new FollowedTask(following, minAltitude);
+    }
+
+    /// <summary>
+    /// Ready the mount for one frame of a followed target (see <see cref="Follower.ReadyAsync"/>) and return what the
+    /// frame records. Says, when it starts and whenever it changes, which drive follows the target and how much a frame
+    /// smears; warns once a task when the mount cannot be brought within tolerance. Fails the task when the target
+    /// would be below its minimum altitude by the end of the frame.
+    /// </summary>
+    public async Task<FollowedFrame> ReadyFrameAsync(TaskHandle handle, FollowedTask followed, double seconds, CancellationToken cancellationToken) {
+        var follower = followed.Follower;
+        var path = follower.Path;
+        var ends = Timestamp.Now() + follower.LeadSeconds + seconds;
+
+        if (path.At(ends).AltDeg < followed.MinAltitudeDeg) {
+            throw new InvalidOperationException($"{path.Describe} sets below {followed.MinAltitudeDeg:0.#}° before the next frame would end");
+        }
+
+        var frame = await follower.ReadyAsync(seconds, cancellationToken).ConfigureAwait(false);
+
+        if (followed.Said != frame.Drive) {
+            followed.Said = frame.Drive;
+            await handle.EventAsync($"{handle.Task.Name}: following {path.Describe} with {MountDrives.Describe(frame.Drive)}; it drifts {frame.DriftArcsecPerSec:0.##}″/s against the mount, {frame.SmearArcsec:0.#}″ over a {seconds:0.#} s frame").ConfigureAwait(false);
+        }
+
+        if (!followed.Warned && !(frame.OffArcsec <= follower.ToleranceArcsec)) {
+            followed.Warned = true;
+            var off = double.IsNaN(frame.OffArcsec) ? "the mount gave no position to judge by" : $"{frame.OffArcsec:0}″ off at mid-exposure";
+            await handle.EventAsync($"{path.Describe}: not within {follower.ToleranceArcsec:0}″ after {follower.MaxRepoints} re-points ({off}); exposing anyway", Level.Warn).ConfigureAwait(false);
+        }
+
+        return frame;
+    }
+
+    /// <summary>A followed task is over: the reticle stops following. The mount is left in its drive, where it was.</summary>
+    public void EndFollowing() {
+        lock (gate) {
+            followedPath = null;
+        }
     }
 
     /// <summary>A program task: handed to the sequencer host under the same one-instrument lock as a device task.</summary>
@@ -1493,6 +1658,24 @@ public class ObservatoryAgent : SiteAgent {
 /// <param name="Roi">The part of the sensor to read out (v9); null = the whole frame.</param>
 public sealed record PlannedExposure(int Index, double Seconds, string? Filter, int? Binning = null, int? Gain = null, int? Offset = null, int? ReadoutMode = null, Roi? Roi = null);
 
+/// <summary>A followed task's follower and what its frames have said; see <see cref="ObservatoryAgent.BeginFollowingAsync"/>.</summary>
+public sealed class FollowedTask {
+    public FollowedTask(Follower follower, double minAltitudeDeg) {
+        Follower = follower;
+        MinAltitudeDeg = minAltitudeDeg;
+    }
+
+    public Follower Follower { get; }
+
+    public double MinAltitudeDeg { get; }
+
+    /// <summary>The drive last announced in an event.</summary>
+    internal MountDrive? Said { get; set; }
+
+    /// <summary>Warned already that the mount could not be brought within tolerance.</summary>
+    internal bool Warned { get; set; }
+}
+
 /// <summary>A claimed task, laid out for a host that runs it with its own instructions. See <see cref="ObservatoryAgent.PlanTask"/>.</summary>
 public sealed record TaskPlan(string TaskId, string TaskName, string TargetName, double RaJ2000Deg, double DecJ2000Deg, bool NeedsSlew, int Attempt, int TotalFrames, int FramesHeld, IReadOnlyList<PlannedExposure> Exposures) {
     /// <summary>Nothing to take: the service holds every frame already.</summary>
@@ -1504,8 +1687,15 @@ public sealed record TaskPlan(string TaskId, string TaskName, string TargetName,
     /// <summary>How far the mount pointed from the target when the plan was made, arcminutes (null: no coordinates).</summary>
     public double? MountOffArcmin { get; init; }
 
+    /// <summary>
+    /// A target the agent follows itself (a satellite): the host does not acquire it, and readies each frame with
+    /// <see cref="ObservatoryAgent.ReadyFrameAsync"/> after <see cref="ObservatoryAgent.BeginFollowingAsync"/>. Null for a fixed target.
+    /// </summary>
+    public ISkyPath? Path { get; init; }
+
     /// <summary>Why <see cref="NeedsSlew"/> is what it is, for a log line.</summary>
-    public string SlewReason => !NeedsSlew ? $"the mount tracks {MountOffArcmin:0.0}′ from it"
+    public string SlewReason => Path != null ? $"{Path.Describe} is followed before each frame"
+        : !NeedsSlew ? $"the mount tracks {MountOffArcmin:0.0}′ from it"
         : MountState == null ? "no mount reading"
         : MountState != Devices.MountState.Tracking ? $"the mount is {MountState.ToString()!.ToLowerInvariant()}, not tracking"
         : MountOffArcmin == null ? "the mount reports no coordinates"

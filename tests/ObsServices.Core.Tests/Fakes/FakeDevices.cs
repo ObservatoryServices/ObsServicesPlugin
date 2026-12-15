@@ -1,5 +1,6 @@
 using ObsServices.Core;
 using ObsServices.Core.Devices;
+using ObsServices.Core.Sky;
 using ObsServices.Core.Imaging;
 using ObsServices.Core.Protocol;
 
@@ -70,11 +71,22 @@ public sealed class FakeMount : IMountDevice {
         }
     }
 
-    public async Task SlewAsync(double raJ2000Deg, double decJ2000Deg, CancellationToken ct) {
+    /// <summary>Where it stands: what N.I.N.A.'s profile would say.</summary>
+    public SiteLocation? Location => new(latDeg, lonDeg, 0);
+
+    /// <summary>The drives it offers; the default two unless a test takes one away.</summary>
+    public IReadOnlyList<MountDrive> Drives { get; set; } = new[] { MountDrive.Sidereal, MountDrive.Stopped };
+
+    // The fake has one frame: it reports the same place as of date and J2000, so a slew of date goes where a J2000 one would.
+    public Task SlewOfDateAsync(double raDeg, double decDeg, CancellationToken ct) => SlewToAsync($"slew of date {raDeg:0.##} {decDeg:0.##}", raDeg, decDeg, ct);
+
+    public Task SlewAsync(double raJ2000Deg, double decJ2000Deg, CancellationToken ct) => SlewToAsync($"slew {raJ2000Deg:0.##} {decJ2000Deg:0.##}", raJ2000Deg, decJ2000Deg, ct);
+
+    private async Task SlewToAsync(string call, double raJ2000Deg, double decJ2000Deg, CancellationToken ct) {
         double distance;
 
         lock (gate) {
-            Calls.Add($"slew {raJ2000Deg:0.##} {decJ2000Deg:0.##}");
+            Calls.Add(call);
 
             if (state == MountState.Parked) {
                 throw new InvalidOperationException("mount is parked");
@@ -105,6 +117,11 @@ public sealed class FakeMount : IMountDevice {
             Calls.Add($"tracking {enabled}");
 
             if (state != MountState.Parked) {
+                if (enabled && state != MountState.Tracking) {
+                    // tracking from where it stopped, not back to where it last slewed
+                    target = (Astro.RaDeg(Lst, ha), dec);
+                }
+
                 state = enabled ? MountState.Tracking : MountState.Stopped;
             }
         }
@@ -322,7 +339,7 @@ public sealed class FakeCamera : ICameraDevice {
                     new FitsCard("CCD-TEMP", -10.0),
                     new FitsCard("OBSTASK", request.TaskId, "observatory service task"),
                     new FitsCard("OBSFRAME", request.FrameIndex, "exposure number within the task, 0-based"),
-                });
+                }.Concat(request.Cards ?? Array.Empty<FitsCard>()));
                 var info = new FrameInfo {
                     Kind = ImageKind.Light,
                     CapturedAt = started,

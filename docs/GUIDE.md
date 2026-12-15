@@ -106,6 +106,17 @@ A task whose observing window has already closed is skipped with a note. A task 
 reconnect only takes the frames the service does not hold yet. A filter the wheel lacks is reported
 and the frame taken through the current filter.
 
+A **satellite** (a task whose target is a satellite's element lines) is followed by the plugin, not acquired:
+- **Acquire target** does not run. Instead the plugin waits for the satellite to clear the task's minimum
+  altitude, and before every frame it points the mount where the satellite will be at mid-exposure. For a
+  geostationary satellite that means turning tracking off.
+- No triggers run around its frames: a dither, a re-centre or an autofocus run would pull the mount off it.
+- **Before exposures** and **After exposures** run as usual.
+- Each frame records where the satellite was and how much it smeared.
+
+Set the site's latitude, longitude and elevation in N.I.N.A.'s options: the plugin places the satellite from
+them. The README's *Satellites* section has the details.
+
 ## 5. What a request can ask for
 
 Besides the target and the exposure list, a request may carry these. All are optional; absent means

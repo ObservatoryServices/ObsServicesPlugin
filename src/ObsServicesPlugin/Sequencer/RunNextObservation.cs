@@ -83,7 +83,8 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
     private SequentialContainer afterExposures;
     private SequentialContainer releaseTarget;
     private SequentialContainer whenIdle;
-    private (string Name, double RaDeg, double DecDeg)? held;
+    // Followed: the moving target's name for itself (NORAD 25544), for one the agent follows; null for a fixed target
+    private (string Name, double RaDeg, double DecDeg, string? Followed)? held;
     private SwitchFilter? filterSwitch;
     private TaskExposure? exposure;
     private InputTarget target;
@@ -479,13 +480,22 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             programItems = await OnUiThreadAsync(() => LoadProgramItems(factory!, program));
         }
 
+        if (plan.Path != null && program != null) {
+            throw new InvalidOperationException($"{plan.Path.Describe} is followed frame by frame by the plugin's own exposures; a {program.Format} program's instructions cannot follow it");
+        }
+
         // the same target as the task before (within SameTargetArcmin) stays acquired: no release, and no acquire as
-        // long as the mount still tracks it; anything else is a new target
-        var heldOff = held is { } h ? Astro.SeparationDeg(h.RaDeg, h.DecDeg, plan.RaJ2000Deg, plan.DecJ2000Deg) * 60 : (double?)null;
-        var sameTarget = heldOff is { } o && o <= SameTargetArcmin;
-        var acquire = !sameTarget || plan.NeedsSlew;
-        var why = held == null ? "no target held" : !sameTarget ? $"a new target ({heldOff:0.0}′ from {held.Value.Name})" : plan.SlewReason;
-        Logger.Info($"[ObsServices] Run next observation: {plan.TaskName}: {(acquire ? "acquiring" : "already on target")} ({why}; same target within {SameTargetArcmin:0.#}′)");
+        // long as the mount still tracks it; anything else is a new target. A followed target (a satellite) is the same
+        // one by its name for itself, and never acquired by the slot: the agent points the mount before each frame.
+        var followed = plan.Path?.Describe;
+        var heldOff = held is { Followed: null } h && followed == null ? Astro.SeparationDeg(h.RaDeg, h.DecDeg, plan.RaJ2000Deg, plan.DecJ2000Deg) * 60 : (double?)null;
+        var sameTarget = followed != null ? held?.Followed == followed : heldOff is { } o && o <= SameTargetArcmin;
+        var acquire = followed == null && (!sameTarget || plan.NeedsSlew);
+        var why = followed != null ? plan.SlewReason
+            : held == null ? "no target held"
+            : !sameTarget ? (heldOff is { } off ? $"a new target ({off:0.0}′ from {held.Value.Name})" : $"a new target (after {held.Value.Name})")
+            : plan.SlewReason;
+        Logger.Info($"[ObsServices] Run next observation: {plan.TaskName}: {(acquire ? "acquiring" : followed != null ? "following" : "already on target")} ({why}; same target within {SameTargetArcmin:0.#}′)");
         Active = new TaskContext(plan, plan.Parameters);
 
         if (held != null && !sameTarget) {
@@ -505,7 +515,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             return 0;
         });
 
-        var dither = plan.DitherEvery is { } every ? OverrideDither(every) : null;
+        var dither = plan.DitherEvery is { } every && followed == null ? OverrideDither(every) : null;
 
         // the task's cancel from the service stops the N.I.N.A. instructions too. N.I.N.A. cancels its own sequences
         // from the UI thread (the Stop button), and what its instructions register on the token (abort exposure, driver
@@ -530,18 +540,23 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         });
         var ct = ninaCts.Token;
         var steps = new Steps();
+        FollowedTask? following = null;
 
         try {
             await OnUiThreadAsync(() => { observation.ResetProgress(); return 0; });
 
-            if (acquire) {
+            if (followed != null) {
+                // waits for it to rise; the mount is pointed before each frame
+                ObservationStatus = $"{plan.TargetName}: following {followed}";
+                following = await agent.BeginFollowingAsync(handle, ct);
+            } else if (acquire) {
                 ObservationStatus = $"{plan.TargetName}: acquiring";
                 await RunSlotAsync(acquireTarget, progress, ct, steps);
             } else {
                 await handle.ProgressAsync(0.0, $"already on {plan.TargetName} ({why}), not acquiring again");
             }
 
-            SetHeld((plan.TargetName, plan.RaJ2000Deg, plan.DecJ2000Deg));
+            SetHeld((plan.TargetName, plan.RaJ2000Deg, plan.DecJ2000Deg, followed));
 
             if (plan.FramesHeld > 0) {
                 await handle.EventAsync($"{plan.TaskName}: the service holds {plan.FramesHeld} of {plan.TotalFrames} frames; taking the rest");
@@ -559,12 +574,17 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
                     await RunItemAsync(item, steps, progress, ct);
                 }
             } else {
-                await RunExposuresAsync(agent, plugin, handle, plan, filters, progress, ct, steps);
+                await RunExposuresAsync(agent, plugin, handle, plan, following, filters, progress, ct, steps);
             }
 
             ObservationStatus = $"{plan.TargetName}: after exposures";
             await RunSlotAsync(afterExposures, progress, ct, steps);
         } finally {
+            if (following != null) {
+                agent.EndFollowing();
+            }
+
+            exposure!.Followed = null;
             Active = null;
             dither?.Invoke();
             ObservationStatus = string.Empty;
@@ -581,12 +601,19 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
         token.ThrowIfCancellationRequested();
     }
 
-    private void SetHeld((string Name, double RaDeg, double DecDeg)? value) {
+    private void SetHeld((string Name, double RaDeg, double DecDeg, string? Followed)? value) {
         held = value;
         RaisePropertyChanged(nameof(HeldTarget));
     }
 
-    private async Task RunExposuresAsync(NinaSiteAgent agent, Plugin plugin, TaskHandle handle, TaskPlan plan, List<FilterInfo> filters, IProgress<ApplicationStatus> progress, CancellationToken ct, Steps steps) {
+    /// <summary>
+    /// The task's exposures with the plugin's own steps. A followed target's (<paramref name="following"/>) are readied
+    /// by the agent before each (it re-points the mount when the target would be off at mid-exposure) and run without
+    /// the triggers above: a dither, an autofocus run or a re-centre would move the mount off a satellite, or take its
+    /// frames against trailing stars.
+    /// </summary>
+    private async Task RunExposuresAsync(NinaSiteAgent agent, Plugin plugin, TaskHandle handle, TaskPlan plan, FollowedTask? following, List<FilterInfo> filters, IProgress<ApplicationStatus> progress, CancellationToken ct, Steps steps) {
+        var triggers = following == null;
         var taken = plan.FramesHeld;
         var totalSeconds = Math.Max(plan.Exposures.Sum(e => e.Seconds), double.Epsilon);
         var doneSeconds = 0.0;
@@ -601,7 +628,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
                 if (info != null) {
                     filterSwitch!.Filter = info;
                     ObservationStatus = $"{plan.TargetName}: filter {info.Name}";
-                    await RunItemAsync(filterSwitch, steps, progress, ct);
+                    await RunItemAsync(filterSwitch, steps, progress, ct, triggers);
                     currentFilter = slot.Filter;
                 } else {
                     await handle.EventAsync($"filter {slot.Filter} is not in the wheel; exposing through the current filter", Level.Warn);
@@ -620,12 +647,19 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             te.Roi = roi;
             te.Slot = (plan.TaskId, slot.Index, plan.Attempt); // stamped on the frame itself; the mark below is for frames other steps take meanwhile
 
+            if (following != null) {
+                ObservationStatus = $"{plan.TargetName}: pointing for {slot.Index + 1}/{plan.TotalFrames}";
+                te.Followed = await agent.ReadyFrameAsync(handle, following, slot.Seconds, ct);
+            } else {
+                te.Followed = null;
+            }
+
             plugin.Slots.Mark(plan.TaskId, slot.Index, plan.Attempt);
             (plugin.Devices.Camera as NinaCamera)?.ExpectExposure(slot.Seconds); // so the camera telemetry shows the length and countdown
             var asks = NinaCamera.Describe(binning, roi);
             ObservationStatus = $"{plan.TargetName}: exposing {slot.Filter ?? "current filter"} {slot.Seconds:0.#}s{(asks.Length > 0 ? " " + asks : "")} ({slot.Index + 1}/{plan.TotalFrames})";
             await handle.ProgressAsync(doneSeconds / totalSeconds, $"exposing {slot.Filter ?? "current filter"} {slot.Seconds:0.#}s ({slot.Index + 1}/{plan.TotalFrames})");
-            await RunItemAsync(te, steps, progress, ct);
+            await RunItemAsync(te, steps, progress, ct, triggers);
             doneSeconds += slot.Seconds;
             taken++;
             await handle.FramesAsync(taken, plan.TotalFrames);
@@ -659,13 +693,13 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
     /// look before and after, so a meridian flip, dither or autofocus trigger on the loop fires between our exposures
     /// as it would between the user's own.
     /// </summary>
-    private static async Task RunItemAsync(ISequenceItem item, Steps steps, IProgress<ApplicationStatus> progress, CancellationToken ct) {
+    private static async Task RunItemAsync(ISequenceItem item, Steps steps, IProgress<ApplicationStatus> progress, CancellationToken ct, bool triggers = true) {
         var previous = steps.Previous;
         steps.Previous = item;
         ct.ThrowIfCancellationRequested();
         await OnUiThreadAsync(() => { item.ResetProgress(); return 0; });
 
-        for (var c = item.Parent; c != null; c = c.Parent) {
+        for (var c = item.Parent; triggers && c != null; c = c.Parent) {
             if (c is ITriggerable t) {
                 await t.RunTriggers(previous!, item, progress, ct);
             }
@@ -673,7 +707,7 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
 
         await item.Run(progress, ct);
 
-        for (var c = item.Parent; c != null; c = c.Parent) {
+        for (var c = item.Parent; triggers && c != null; c = c.Parent) {
             if (c is ITriggerable t) {
                 await t.RunTriggersAfter(previous!, item, progress, ct);
             }
