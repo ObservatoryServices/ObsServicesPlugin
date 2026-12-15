@@ -77,6 +77,9 @@ public sealed class FakeMount : IMountDevice {
     /// <summary>The drives it offers; the default two unless a test takes one away.</summary>
     public IReadOnlyList<MountDrive> Drives { get; set; } = new[] { MountDrive.Sidereal, MountDrive.Stopped };
 
+    /// <summary>Its driver takes right ascension and declination rates.</summary>
+    public bool CanSetRates { get; set; }
+
     // The fake has one frame: it reports the same place as of date and J2000, so a slew of date goes where a J2000 one would.
     public Task SlewOfDateAsync(double raDeg, double decDeg, CancellationToken ct) => SlewToAsync($"slew of date {raDeg:0.##} {decDeg:0.##}", raDeg, decDeg, ct);
 

@@ -17,6 +17,8 @@ public sealed class NinaMount : IMountDevice {
     private readonly IProfileService? profiles;
     // a rate other than sidereal was set here: the driver keeps it through stopping, starting and slewing
     private bool offSidereal;
+    // the driver whose own word on what it can do was last logged; null while none is connected
+    private string? described;
 
     public NinaMount(ITelescopeMediator telescope, IProfileService? profiles = null) {
         this.telescope = telescope;
@@ -29,9 +31,11 @@ public sealed class NinaMount : IMountDevice {
         var info = telescope.GetInfo();
 
         if (info == null || !info.Connected) {
+            described = null;
             return MountReading.Disconnected;
         }
 
+        DescribeOnce(info);
         var state = info.AtPark ? MountState.Parked
             : info.Slewing ? MountState.Slewing
             : info.TrackingEnabled ? MountState.Tracking
@@ -104,6 +108,32 @@ public sealed class NinaMount : IMountDevice {
 
             return drives;
         }
+    }
+
+    /// <summary>The driver takes both a right ascension and a declination rate (N.I.N.A. hides its Custom mode from its own panel).</summary>
+    public bool CanSetRates => telescope.GetInfo() is { Connected: true } info && info.CanSetRightAscensionRate && info.CanSetDeclinationRate;
+
+    /// <summary>
+    /// The driver's own word on what it can do, logged once a connection, for whoever wonders why the service says what it
+    /// does of the mount. Never sent: the service hears only what the agent makes of it.
+    /// </summary>
+    private void DescribeOnce(NINA.Equipment.Equipment.MyTelescope.TelescopeInfo info) {
+        var who = $"{info.DeviceId}|{info.Name}";
+
+        if (Interlocked.Exchange(ref described, who) == who) {
+            return;
+        }
+
+        static string Rates(IList<(double, double)>? rates) =>
+            rates is { Count: > 0 } ? string.Join(", ", rates.Select(r => $"{r.Item1:0.####}-{r.Item2:0.####}°/s")) : "none listed";
+
+        Logger.Info($"[ObsServices] mount {info.Name}, driver {info.DriverVersion}: {info.AlignmentMode}, coordinates {info.EquatorialSystem}; "
+            + $"tracking modes {string.Join(", ", info.TrackingModes ?? Array.Empty<TrackingMode>())}; can turn tracking off {info.CanSetTrackingEnabled}; "
+            + $"can set right ascension rate {info.CanSetRightAscensionRate}, declination rate {info.CanSetDeclinationRate}; "
+            + $"can move axes {info.CanMovePrimaryAxis}/{info.CanMoveSecondaryAxis} (primary {Rates(info.PrimaryAxisRates)}; secondary {Rates(info.SecondaryAxisRates)}); "
+            + $"can slew {info.CanSlew}, to alt/az {info.CanSlewAltAz}; park {info.CanPark}, set park {info.CanSetPark}, find home {info.CanFindHome}; "
+            + $"pulse guide {info.CanPulseGuide}; set pier side {info.CanSetPierSide}; "
+            + $"actions {(info.SupportedActions is { Count: > 0 } actions ? string.Join(", ", actions) : "none")}");
     }
 
     public async Task SetDriveAsync(MountDrive to, CancellationToken cancellationToken) {

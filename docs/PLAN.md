@@ -911,3 +911,49 @@ For the service's owner (section-7; not changed here):
 4. Whether being sunlit counts in scheduling (it is computed but not used); the 48 h window for geostationary
    satellites.
 5. `requests.rs:396` places bodies at elevation 0: confirm that is never used for pointing.
+
+## What a mount can do, said to the service (2026-12-15)
+
+Proposed here, built on the service by the agent that manages it (telescope_control `61dff66`, protocol still v14:
+these are properties, not messages); the plugin's side done here.
+
+- **The contract** (`telescope_protocol::mount`, `observatory.channels.MOUNT_*`; `Channels.Mount*` here), on the mount's
+  entity, which is its instrument's:
+  - declared as values: `drives` (sidereal, lunar, solar, king, stopped, rates) and `follow` (repoint, rates, native);
+  - reported: `follow_max_rate_deg_s` (on the sky, in alt/az, as the service measures a pass), `slew_rate_deg_s`,
+    `settle_s`;
+  - what is not said is not known. Nothing is refused on these: a pass faster than the limit is queued with a
+    warning ("will trail"). Repoint alone with no rate reported is taken as 0.
+  - `target:tle` in `hello` is still the gate for being handed a satellite. A repeated `hello` widens a session;
+    narrowing one is untested at the service.
+- **The agent** (`ObservatoryAgent`):
+  - `FollowWays()`: `repoint` while the mount is connected, can stop, and has a location. Nothing more until
+    phase 2 (rates).
+  - `MoreCapabilities()` adds `target:tle` while it can follow. `SiteAgent.CapabilitiesNow()` is what a hello says
+    and what `AcceptTask` checks. `HelloAgainIfGrown()` sends the whole list again within a session when it grew (the
+    declaration follows it); one that only shrank waits for the next session.
+  - The mount's declaration: `drives` (`DriveWords`, `rates` when `IMountDevice.CanSetRates`) and `follow`, once
+    connected; `mode` without `stopped` for a mount that cannot stop.
+  - State: `follow_max_rate_deg_s` 0 while the only way is repoint; slew and settle once measured (`SlewCosts`, one
+    per mount driver, shared by its followers: `MeasuredSlewDegPerSec`, `MeasuredSettleSeconds`).
+  - A satellite is refused when the mount cannot stop, or is not connected.
+- **Plugin**: `NinaMount.CanSetRates` (both `CanSetRightAscensionRate` and `CanSetDeclinationRate`); the driver's
+  own flags logged once a connection (tracking modes, turning tracking off, both rates, axis rates, park, home, pulse
+  guiding, pier side, actions). N.I.N.A.'s panel hides Custom for every mount (`TelescopeVM.cs:523`).
+- **Tests**: `AMountSaysWhatItCanDoAndIsHandedSatellitesOnceItCanFollowOne` against the `61dff66` server:
+  - the satellite held back while the mount is not connected, and handed over by the repeated hello once it is;
+  - the declaration and the reported limit;
+  - the service's warning for a low pass;
+  - the modes said again for a mount that cannot stop.
+  
+  Also `FollowerTests` (costs carried to the next target; guesses not measurements) and `PluginTests` (`CanSetRates`,
+  Windows).
+- **For the service** (found while testing):
+  - The `/entities` view, and the check on `set` requests, merge every declaration into the session's hello entities
+    (`merge_hello_entities`, `narrow`). That merge never drops a property, nor empties values. So a mount that stops
+    declaring `follow` mid-session still shows it there until the next hello. `site.declared`, which the trail
+    warning reads, is right.
+  - A reported value cannot be withdrawn: `follow_max_rate_deg_s` stays at its last value when the mount stops being
+    able to follow.
+- Not yet: `rates` as a way to follow (phase 2: `SetCustomTrackingRate`, a real limit); the current drive as a value
+  of `drives`; `native`.

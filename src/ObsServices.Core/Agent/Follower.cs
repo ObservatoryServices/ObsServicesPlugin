@@ -12,7 +12,7 @@ namespace ObsServices.Core.Agent;
 /// </summary>
 public sealed record FollowedFrame(ISkyPath Path, SkyPlace Middle, double OffArcsec, double DriftArcsecPerSec, double SmearArcsec, MountDrive Drive, bool Repointed) {
     /// <summary>The drive's word in a header: <c>stopped</c>, <c>sidereal</c>, <c>lunar</c>….</summary>
-    public static string DriveWord(MountDrive drive) => drive.ToString().ToLowerInvariant();
+    public static string DriveWord(MountDrive drive) => MountDrives.Word(drive);
 
     /// <summary>
     /// Header cards for the frame, beside the target's mid-exposure J2000 place (which goes where any target's
@@ -67,16 +67,16 @@ public sealed class Follower {
     private readonly IMountDevice mount;
     private readonly Func<double> clock;
     private bool following;
-    private double settleSeconds = 5.0;
-    private double slewDegPerSec = 2.0;
 
     /// <param name="toleranceArcsec">How far apart the mount and the target may be at mid-exposure before a re-point.</param>
     /// <param name="clock">Unix seconds now; the wall clock unless a test says otherwise.</param>
-    public Follower(IMountDevice mount, ISkyPath path, double toleranceArcsec, Func<double>? clock = null) {
+    /// <param name="costs">What re-pointing this mount is known to cost, from followers before; a fresh guess otherwise.</param>
+    public Follower(IMountDevice mount, ISkyPath path, double toleranceArcsec, Func<double>? clock = null, SlewCosts? costs = null) {
         this.mount = mount;
         Path = path;
         ToleranceArcsec = toleranceArcsec > 0 ? toleranceArcsec : 60.0;
         this.clock = clock ?? Protocol.Timestamp.Now;
+        Costs = costs ?? new SlewCosts();
     }
 
     /// <summary>The mount it drives.</summary>
@@ -99,7 +99,7 @@ public sealed class Follower {
     public int MaxRepoints { get; set; } = 4;
 
     /// <summary>What re-pointing is learned to cost: settling, and slewing speed.</summary>
-    public (double SettleSeconds, double SlewDegPerSec) Costs => (settleSeconds, slewDegPerSec);
+    public SlewCosts Costs { get; }
 
     /// <summary>Follow a new path for the same target (fresher lines) without re-acquiring it.</summary>
     public void Follow(ISkyPath path) => Path = path;
@@ -204,7 +204,7 @@ public sealed class Follower {
         var now = Path.At(start);
         var distance = reading.RightAscensionDeg is { } ra && reading.DeclinationDeg is { } dec ? Astro.SeparationDeg(ra, dec, now.RaDateDeg, now.DecDateDeg) : 90.0;
         // when the drive will be set: the slew, then its settling, as learned
-        var driveAt = start + settleSeconds + distance / slewDegPerSec;
+        var driveAt = start + Costs.SecondsFor(distance);
         var tMid = driveAt + LeadSeconds + exposureSeconds / 2;
         var then = Path.At(tMid);
         // the mount tracks the stars until the drive is set, then its pointing runs at the drive's rate
@@ -213,16 +213,54 @@ public sealed class Follower {
         // the drive takes as it is asked for; a host may take a while longer to say so (N.I.N.A.: a polling interval)
         var took = clock() - start;
         await mount.SetDriveAsync(drive, cancellationToken).ConfigureAwait(false);
-
-        // a short re-point teaches what settling costs; a long one, how fast the mount slews
-        if (distance < 1.0) {
-            settleSeconds = Math.Clamp(took - distance / slewDegPerSec, 0.2, 120.0);
-        } else {
-            slewDegPerSec = Math.Clamp(distance / Math.Max(took - settleSeconds, 1.0), 0.2, 20.0);
-        }
-
+        Costs.Learn(distance, took);
         Drive = drive;
         following = true;
         Repoints++;
+    }
+}
+
+/// <summary>
+/// What re-pointing a mount is learned to cost, kept for the mount across the targets it follows: how long it takes to
+/// settle after a slew, and how fast it slews. Each starts as a guess and is measured by the follower's own slews (a
+/// short one teaches settling, a long one speed); only a measured one is told to the service.
+/// </summary>
+public sealed class SlewCosts {
+    private readonly object gate = new();
+    private double settleSeconds = 5.0;
+    private double slewDegPerSec = 2.0;
+    private bool settleMeasured;
+    private bool slewMeasured;
+
+    public double SettleSeconds { get { lock (gate) return settleSeconds; } }
+
+    public double SlewDegPerSec { get { lock (gate) return slewDegPerSec; } }
+
+    /// <summary>The settling time, once a slew has measured it; null while it is the first guess.</summary>
+    public double? MeasuredSettleSeconds { get { lock (gate) return settleMeasured ? settleSeconds : null; } }
+
+    /// <summary>The slewing speed, once a slew has measured it; null while it is the first guess.</summary>
+    public double? MeasuredSlewDegPerSec { get { lock (gate) return slewMeasured ? slewDegPerSec : null; } }
+
+    /// <summary>Seconds from starting a slew of <paramref name="distanceDeg"/> to the mount being settled, as learned.</summary>
+    public double SecondsFor(double distanceDeg) {
+        lock (gate) return settleSeconds + distanceDeg / slewDegPerSec;
+    }
+
+    /// <summary>A slew of <paramref name="distanceDeg"/> took <paramref name="tookSeconds"/> until the mount was settled.</summary>
+    public void Learn(double distanceDeg, double tookSeconds) {
+        lock (gate) {
+            if (distanceDeg < 1.0) {
+                settleSeconds = Math.Clamp(tookSeconds - distanceDeg / slewDegPerSec, 0.2, 120.0);
+                settleMeasured = true;
+            } else {
+                slewDegPerSec = Math.Clamp(distanceDeg / Math.Max(tookSeconds - settleSeconds, 1.0), 0.2, 20.0);
+                slewMeasured = true;
+            }
+        }
+    }
+
+    public override string ToString() {
+        lock (gate) return $"settle {settleSeconds:0.0} s{(settleMeasured ? "" : " (guessed)")}, slew {slewDegPerSec:0.00}°/s{(slewMeasured ? "" : " (guessed)")}";
     }
 }

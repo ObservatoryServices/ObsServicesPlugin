@@ -62,8 +62,8 @@ public class ObservatoryAgent : SiteAgent {
     public ObservatoryAgent(string baseUrl, string siteId, string token, IDeviceSet devices, ObservatoryAgentOptions? options = null) : base(baseUrl, siteId, token) {
         this.devices = devices;
         this.options = options ?? new ObservatoryAgentOptions();
-        // satellites are followed here, from their element lines: the service hands them only to an agent that says so
-        Capabilities.AddRange(new[] { "mount", "camera", "roof", Endpoint.Capability, Body.Capability(SatelliteKind) });
+        // (satellites, target:tle, only while the mount can follow one: MoreCapabilities)
+        Capabilities.AddRange(new[] { "mount", "camera", "roof", Endpoint.Capability });
 
         if (devices.Sequencer != null) {
             Capabilities.AddRange(devices.Sequencer.Formats.Select(ProgramRef.Capability));
@@ -76,6 +76,55 @@ public class ObservatoryAgent : SiteAgent {
 
     /// <summary>Advertised in <c>hello</c> when the agent starts in telemetry-only mode.</summary>
     public const string TelemetryOnlyCapability = "telemetry_only";
+
+    /// <summary>
+    /// Satellites are followed here, from their element lines, and the service hands them only to an agent that says so
+    /// (<c>target:tle</c>): said while the mount can follow one, so a mount that connects later is said in a hello again.
+    /// </summary>
+    protected override IEnumerable<string> MoreCapabilities() {
+        if (FollowWays().Count > 0) {
+            yield return Body.Capability(SatelliteKind);
+        }
+    }
+
+    /// <summary>
+    /// The ways this agent keeps a moving target in the field with the mount as it is now (the values of
+    /// <see cref="Channels.MountFollow"/>): stop it and point again, where its tracking can be turned off and it knows
+    /// where it stands. Nothing while it is not connected: what is not known is not said.
+    /// </summary>
+    public IReadOnlyList<string> FollowWays() {
+        if (devices.Mount is not { } mount || !mount.Read().Connected || mount.Location == null) {
+            return Array.Empty<string>();
+        }
+
+        return mount.Drives.Contains(MountDrive.Stopped) ? new[] { Channels.FollowRepoint } : Array.Empty<string>();
+    }
+
+    /// <summary>The rates the mount can track at, as the protocol words them (the values of <see cref="Channels.MountDrives"/>), in its order.</summary>
+    public static IReadOnlyList<string> DriveWords(IMountDevice mount) {
+        var words = mount.Drives.Select(MountDrives.Word).ToHashSet();
+
+        if (mount.CanSetRates) {
+            words.Add(Channels.DriveRates);
+        }
+
+        return Channels.MountDriveWords.Where(words.Contains).ToList();
+    }
+
+    // what re-pointing the mount is learned to cost, and the device it was learned of: a different driver starts again
+    private (string? Device, SlewCosts Costs) slewCosts = (null, new SlewCosts());
+
+    private SlewCosts CostsOf(IMountDevice mount) {
+        var device = mount.Endpoint?.Id;
+
+        lock (gate) {
+            if (slewCosts.Device != device) {
+                slewCosts = (device, new SlewCosts());
+            }
+
+            return slewCosts.Costs;
+        }
+    }
 
     public const string TelemetryOnlyReason = "agent is in telemetry-only mode";
 
@@ -345,12 +394,28 @@ public class ObservatoryAgent : SiteAgent {
     protected virtual IEnumerable<Entity> DeclaredEntities() {
         var b = Binding;
 
-        if (b.MountEntity != null && devices.Mount != null) {
+        if (b.MountEntity != null && devices.Mount is { } mount) {
+            // what the mount can do is said once it is connected (and again when that changes), all of it together with
+            // the rest, since a declaration replaces what was said of the part; until then, nothing is known of it
+            var connected = mount.Read().Connected;
+            var canStop = !connected || mount.Drives.Contains(MountDrive.Stopped);
             var props = new List<PropertyInfo> {
                 PropertyInfo.Number(Channels.MountRaDeg, "deg", "Sky right ascension to slew to (with dec_deg)").AsWritable(),
                 PropertyInfo.Number(Channels.MountDecDeg, "deg", "Sky declination to slew to (with ra_deg)").AsWritable(),
-                PropertyInfo.Text(Channels.MountMode, new[] { Channels.MountModeParked, Channels.MountModeSlewing, Channels.MountModeTracking, Channels.MountModeStopped }, "Set parked, stopped or tracking").AsWritable(),
+                canStop
+                    ? PropertyInfo.Text(Channels.MountMode, new[] { Channels.MountModeParked, Channels.MountModeSlewing, Channels.MountModeTracking, Channels.MountModeStopped }, "Set parked, stopped or tracking").AsWritable()
+                    : PropertyInfo.Text(Channels.MountMode, new[] { Channels.MountModeParked, Channels.MountModeSlewing, Channels.MountModeTracking }, "Set parked or tracking (its tracking cannot be turned off)").AsWritable(),
             };
+
+            if (connected) {
+                props.Add(PropertyInfo.Text(Channels.MountDrives, DriveWords(mount), "The rate it is tracking at; its values are the rates it can track at"));
+                var ways = FollowWays();
+
+                if (ways.Count > 0) {
+                    props.Add(PropertyInfo.Text(Channels.MountFollow, ways, "How it follows a target that moves; its values are the ways it can"));
+                }
+            }
+
             yield return new Entity { Id = b.MountEntity, Kind = EntityKind.Component, Properties = props };
         }
 
@@ -453,6 +518,12 @@ public class ObservatoryAgent : SiteAgent {
 
     protected override async Task<StateMsg?> StateAsync(CancellationToken cancellationToken) {
         await ReportEndpointsIfChangedAsync().ConfigureAwait(false);
+
+        if (HelloAgainIfGrown()) {
+            // (the declaration follows the hello, whatever the service makes of the one in between)
+            lastDeclaration = null;
+        }
+
         await DeclareIfChangedAsync().ConfigureAwait(false);
         // every device's values go under its endpoint's key, bound or not: the service puts them on the part the
         // endpoint is bound to, and keeps those of one bound to nothing beside it, for whoever binds it
@@ -619,6 +690,24 @@ public class ObservatoryAgent : SiteAgent {
             _ => Channels.MountModeStopped,
         });
 
+        if (devices.Mount is { } device) {
+            if (FollowWays() is [Channels.FollowRepoint]) {
+                // stopping and pointing again holds only what does not cross the sky (a geostationary satellite)
+                m.Set(entity, Channels.MountFollowMaxRate, 0.0);
+            }
+
+            // what the follower has measured of the mount, never its first guesses
+            var costs = CostsOf(device);
+
+            if (costs.MeasuredSlewDegPerSec is { } slew) {
+                m.Set(entity, Channels.MountSlewRate, slew);
+            }
+
+            if (costs.MeasuredSettleSeconds is { } settle) {
+                m.Set(entity, Channels.MountSettle, settle);
+            }
+        }
+
         if (FollowedPath is { } path && mount.State != MountState.Parked) {
             // the aim reticle on a followed target: where it is now, whatever the mount is doing to stay on it
             var place = path.At(Timestamp.Now());
@@ -681,8 +770,15 @@ public class ObservatoryAgent : SiteAgent {
             return false;
         }
 
-        if (task.Target.Body is { Kind: SatelliteKind } && SatellitePathOf(task.Target, out reason) == null) {
-            return false;
+        if (task.Target.Body is { Kind: SatelliteKind }) {
+            if (SatellitePathOf(task.Target, out reason) == null) {
+                return false;
+            }
+
+            if (devices.Mount?.Read().Connected != true) {
+                reason = "the mount is not connected, so the satellite cannot be followed";
+                return false;
+            }
         }
 
         return base.AcceptTask(task, out reason);
@@ -863,6 +959,11 @@ public class ObservatoryAgent : SiteAgent {
             return null;
         }
 
+        if (mount.Read().Connected && !mount.Drives.Contains(MountDrive.Stopped)) {
+            reason = "the mount's tracking cannot be turned off, so it cannot be stopped on a satellite and pointed again";
+            return null;
+        }
+
         if (mount.Location is not { } site) {
             reason = "the mount does not know where it stands (the site's latitude, longitude and elevation), so a satellite cannot be placed";
             return null;
@@ -904,12 +1005,14 @@ public class ObservatoryAgent : SiteAgent {
         var minAltitude = task.Constraints.MinAltitudeDeg ?? 0.0;
         Follower following;
 
+        var costs = CostsOf(mount);
+
         lock (gate) {
-            if (follower is { } before && before.Mount == mount && before.Path is SatellitePath was && path is SatellitePath now && was.Tle.NoradId == now.Tle.NoradId) {
+            if (follower is { } before && before.Mount == mount && before.Costs == costs && before.Path is SatellitePath was && path is SatellitePath now && was.Tle.NoradId == now.Tle.NoradId) {
                 before.Follow(path);
                 following = before;
             } else {
-                following = follower = new Follower(mount, path, options.SlewToleranceArcmin * 60);
+                following = follower = new Follower(mount, path, options.SlewToleranceArcmin * 60, costs: costs);
             }
         }
 

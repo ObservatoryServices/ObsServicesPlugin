@@ -102,9 +102,9 @@ public class FollowerTests {
     }
 
     /// <summary>Over a longitude a little east of the site; an inclined one crossing the equator now, when it drifts fastest.</summary>
-    private static SatellitePath Geo(double now, double inclinationDeg = 0.02) {
+    private static SatellitePath Geo(double now, double inclinationDeg = 0.02, double longitudeDeg = Lon + 5) {
         // a quarter of a sidereal day before now it was furthest south
-        var (l1, l2) = Satellites.Geostationary(90100, now - 6 * 3600, Lon + 5, inclinationDeg, latitudeArgumentDeg: -90);
+        var (l1, l2) = Satellites.Geostationary(90100, now - 6 * 3600, longitudeDeg, inclinationDeg, latitudeArgumentDeg: -90);
         return new SatellitePath(Tle.Parse(l1, l2), Site);
     }
 
@@ -204,6 +204,28 @@ public class FollowerTests {
         var later = await follower.ReadyAsync(10, CancellationToken.None);
         Assert.That(later.Repointed, Is.True);
         Assert.That(mount.Slews - slews, Is.EqualTo(1), "one re-point, aimed ahead by what it learned");
+    }
+
+    [Test]
+    public async Task WhatTheMountWasLearnedToCostCarriesToTheNextTargetAndOnlyMeasuredCostsAreSaid() {
+        var now = Timestamp();
+        var mount = new SimMount(now) { SlewDegPerSec = 1.0, SettleSeconds = 12.0 };
+        var costs = new SlewCosts();
+        Assert.That((costs.MeasuredSettleSeconds, costs.MeasuredSlewDegPerSec), Is.EqualTo(((double?)null, (double?)null)), "first guesses are not measurements");
+
+        var first = new Follower(mount, Geo(now, inclinationDeg: 2), 30, () => mount.Now, costs);
+        await first.ReadyAsync(10, CancellationToken.None);
+        Assert.That(costs.MeasuredSlewDegPerSec, Is.Not.Null, "the long acquiring slew measured the speed");
+        Assert.That(costs.MeasuredSettleSeconds, Is.EqualTo(12.0).Within(0.5), "the short correction measured the settling");
+
+        // another satellite, far from the first: the new follower aims by what this mount was learned to cost
+        mount.Now += 600;
+        var slews = mount.Slews;
+        var second = new Follower(mount, Geo(mount.Now, longitudeDeg: Lon - 30, inclinationDeg: 2), 30, () => mount.Now, costs);
+        Assert.That(second.Costs, Is.SameAs(costs));
+        var frame = await second.ReadyAsync(10, CancellationToken.None);
+        Assert.That(frame.OffArcsec, Is.LessThan(30));
+        Assert.That(mount.Slews - slews, Is.LessThanOrEqualTo(2), $"acquired without relearning ({costs})");
     }
 
     [Test]
