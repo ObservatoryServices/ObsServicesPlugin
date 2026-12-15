@@ -109,7 +109,8 @@ public class FrameSpoolTests {
     public async Task AFrameTheSpoolHasNoRoomForIsNotAnnouncedAndTheServiceIsTold() {
         var (a, fitsA) = Frame(13);
         var (b, fitsB) = Frame(14);
-        var agent = new Announcer { Spool = new FrameSpool(dir) { MinFreeBytes = 1L << 40 } };
+        // a disk a gigabyte short of the floor, whatever this machine's has free
+        var agent = new Announcer { Spool = new FrameSpool(dir) { MinFreeBytes = 2L << 30, FreeBytesForTest = () => 1L << 30 } };
         Assert.ThrowsAsync<SpoolFullException>(() => agent.AnnounceImageAsync(a, fitsA));
         Assert.ThrowsAsync<SpoolFullException>(() => agent.AnnounceImageAsync(b, fitsB));
         var sent = agent.Sent();

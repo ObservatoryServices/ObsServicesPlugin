@@ -820,3 +820,94 @@ history from blocks (`TELESCOPE_SERIES_STORE=blocks`), a site whose agent writes
 - Not yet: the record's state on the options page (blocks waiting, last stored, gaps); a setting for its directory or
   limits; the record of a host that changes the agent token while a block is on its way (the next try takes the new
   token).
+
+## Satellites, geostationary first (2026-12-14)
+
+The aim is imaging satellites in orbit, with closed-loop tracking later. The first step is geostationary targets,
+done properly rather than as an alt/az special case. Phases as proposed:
+1. Re-point between exposures on any mount whose tracking can be stopped (this round).
+2. Custom rates.
+3. Mounts that take element lines.
+4. Closed loop.
+
+The owner's decisions:
+- **A**: declare `target:tle` and propagate with the plugin's own SGP4.
+- **B**: a satellite is just another target, followed in sequence mode too.
+- **C**: no new setting. The re-point threshold is the existing *Same target within* (1′). Smear is never refused,
+  only reported.
+
+- **SGP4** (`Sky/Sgp4.cs`, `Sky/Tle.cs`): a port of the `sgp4` crate 2.4.0 (MIT, notice in the file), covering
+  near-earth, deep-space, resonance and the AFSPC mode.
+  - Verified against the crate's `test_cases.toml` (`tests/.../Fixtures/sgp4`, its MIT licence beside it): 33 cases
+    within 1e-5 km and 2e-9 km/s, with error states matched by kind and time.
+  - Case 23333 (e = 0.97) is 4e-6 km off. Every other case is within about 5e-9.
+- **Frames** (`Sky/Frames.cs`):
+  - ΔT (Espenak–Meeus) and the IAU mean obliquity;
+  - the 63-term nutation (Meeus 22.A), the equation of the equinoxes and GAST;
+  - the J2000 ↔ of-date rotation (IAU 1976 precession, then nutation).
+- **The place** (`Sky/SkyPath.cs`, `SatellitePath`):
+  - TEME, the observer turned by GMST, topocentric;
+  - right ascension of date = TEME's plus the equation of the equinoxes;
+  - J2000 by the rotation; alt/az; sunlit by a low-precision Sun and a cylinder shadow.
+  - Against the service's ephemeris tables (v14 test server, 600 points each for a geostationary and a low orbit),
+    computed the service's way: within 0.001″.
+- **The follower** (`Agent/Follower.cs`): picks the drive with the least drift and readies each frame (mid-exposure
+  prediction, re-point within tolerance, aim ahead by the learned settle and slew rate, at most four tries). It also
+  finds when a target rises. `FollowedFrame.Cards` holds the frame's cards.
+- **The mount interface** (`Devices.cs`): `MountDrive` and `MountDrives`, plus defaults on `IMountDevice`:
+  `Location`, `Drives`, `SetDriveAsync`, `SlewOfDateAsync`. `ExposureRequest.Cards`.
+- **The agent**:
+  - declares `target:tle`;
+  - `AcceptTask` refuses a satellite it cannot place, saying why: no location, no lines, lines that do not read, or
+    a decayed orbit;
+  - `BeginFollowingAsync` (waits for the rise, keeps the follower for the same NORAD), `ReadyFrameAsync` (events,
+    the setting check), `EndFollowing`;
+  - `TaskPlan.Path` for sequence mode; the reticle follows `FollowedPath`.
+- **Plugin**:
+  - `NinaMount`:
+    - `Location` from the profile;
+    - `Drives` from `TrackingModes`, with Stopped only when `CanSetTrackingEnabled`;
+    - `SetDriveAsync` through `SetTrackingMode`/`SetTrackingEnabled`;
+    - `SlewOfDateAsync` as JNOW `Coordinates`;
+    - sidereal put back after a non-sidereal rate.
+    - A J2000 mount's reading of date is now N.I.N.A.'s JNOW of it, the same frame its slews of date are given in.
+      It used to be the J2000 value, about 0.36° off now.
+  - `NinaCamera.AddCards`; `TaskExposure.Followed`.
+  - `RunNextObservation`: no Acquire, no triggers and no dither override for a followed task; same target by NORAD.
+- **Tests**:
+  - `Sgp4Tests`;
+  - `SatellitePathTests` (a geostationary hangs, J2000 ↔ date, a low orbit crosses);
+  - `FollowerTests` (a simulated mount on the test's clock: stopped for geostationary, re-points for 5° inclined,
+    sidereal for a star, a mount that cannot stop, learning the costs, rising);
+  - `SatelliteServiceTests`: the service's places; a geostationary task end to end in agent mode (stopped, on it,
+    frames with the place and cards, the header at the service); one that never rises fails with the reason.
+  - `NinaMountTests` gained JNOW readings and drives (Windows only).
+  - A side fix: `FrameSpoolTests` used a 1 TiB floor, and this disk has more free than that.
+
+First things to run on Windows:
+1. N.I.N.A.'s simulator mount with a real geostationary satellite's lines. Check that `Drives` lists Stopped, that it
+   stops after the slew, and that the frame cards look right.
+2. A real mount, geostationary, in agent mode, then from the sequencer. Check whether `AIMOFF` matches where the
+   satellite lands in the frame.
+3. A J2000-system mount: whether the round trip through N.I.N.A.'s conversion lands on the satellite.
+
+N.I.N.A. bug, noted and harmless here: in `TelescopeSlewCoordinates.cs:19`, `EquatorialSlewCoordinates` converts to
+`EquatorialSystem` before the property is set, so every slew is converted to JNOW first. `AscomTelescope` converts again
+to the mount's own system, so nothing is lost.
+
+Known gaps:
+- **Re-pointing.** It is learned only from slews the follower makes. The lead from "ready" to the shutter opening is
+  a guessed 1 s.
+- **Long exposures.** These smear by the drive's residual. Rates (phase 2) remove it.
+- **The reticle in sequence mode** follows only while the plugin's own steps run.
+
+For the service's owner (section-7; not changed here):
+1. `tle_place` takes TEME's right ascension for the true one. The comment says about 1″, but it is the equation of
+   the equinoxes: up to about 16″, and 8.9″ now. Confirmed against the service in `ThePluginPlacesASatelliteWhereTheServiceDoes`.
+2. The `astro` crate's mean obliquity uses T/100 with coefficients meant for T, about 12″ off. Negligible for
+   satellites; the Sun's and Moon's places may be several arcseconds off.
+3. A satellite task with `earliest` and `latest` set is assigned even when the satellite never clears its minimum
+   altitude in the window (a geostationary one over the far side was handed over; the agent failed it).
+4. Whether being sunlit counts in scheduling (it is computed but not used); the 48 h window for geostationary
+   satellites.
+5. `requests.rs:396` places bodies at elevation 0: confirm that is never used for pointing.

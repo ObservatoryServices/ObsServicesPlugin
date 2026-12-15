@@ -16,6 +16,43 @@ public enum MountState {
 }
 
 /// <summary>
+/// How a mount is driven between slews: at one of the tracking rates, or not at all. A slew leaves a mount at the
+/// sidereal rate; the follower puts it in whichever drive a moving target drifts least under (stopped, for a
+/// geostationary satellite).
+/// </summary>
+public enum MountDrive {
+    Sidereal,
+    Lunar,
+    Solar,
+    King,
+    Stopped,
+}
+
+public static class MountDrives {
+    /// <summary>The sidereal rate, degrees per second: how fast a stopped mount's right ascension runs.</summary>
+    public const double SiderealDegPerSec = 360.98564736629 / 86400.0;
+
+    /// <summary>
+    /// How fast the pointing's right ascension of date runs under a drive, degrees per second; the stars' own is 0.
+    /// The other rates are ASCOM's, in arcseconds of hour angle a second: lunar 14.685, solar 15.0, King 15.0369.
+    /// </summary>
+    public static double RaRateDegPerSec(MountDrive drive) => drive switch {
+        MountDrive.Sidereal => 0.0,
+        MountDrive.Stopped => SiderealDegPerSec,
+        MountDrive.Lunar => SiderealDegPerSec - 14.685 / 3600.0,
+        MountDrive.Solar => SiderealDegPerSec - 15.0 / 3600.0,
+        MountDrive.King => SiderealDegPerSec - 15.0369 / 3600.0,
+        _ => throw new ArgumentOutOfRangeException(nameof(drive)),
+    };
+
+    public static string Describe(MountDrive drive) => drive switch {
+        MountDrive.Stopped => "tracking stopped",
+        MountDrive.Sidereal => "sidereal tracking",
+        _ => drive.ToString().ToLowerInvariant() + " tracking",
+    };
+}
+
+/// <summary>
 /// Which side of the pier the tube is on, for German equatorials. Same meaning as ASCOM's
 /// SideOfPier: East is the normal pose (used west of the meridian), West the flipped pose.
 /// </summary>
@@ -80,6 +117,29 @@ public interface IMountDevice : IEndpointDevice {
 
     /// <summary>Abort any slew and hold position.</summary>
     Task StopAsync(CancellationToken cancellationToken);
+
+    /// <summary>Where the mount stands, as the host has it (N.I.N.A.'s profile); null when it does not know.</summary>
+    Sky.SiteLocation? Location => null;
+
+    /// <summary>The drives the mount can be put in: sidereal always, stopped when its tracking can be turned off.</summary>
+    IReadOnlyList<MountDrive> Drives => new[] { MountDrive.Sidereal, MountDrive.Stopped };
+
+    /// <summary>Put the mount in a drive (it stays where it points).</summary>
+    Task SetDriveAsync(MountDrive drive, CancellationToken cancellationToken) => drive switch {
+        MountDrive.Sidereal => SetTrackingAsync(true, cancellationToken),
+        MountDrive.Stopped => SetTrackingAsync(false, cancellationToken),
+        _ => throw new NotSupportedException($"this mount has no {drive.ToString().ToLowerInvariant()} rate"),
+    };
+
+    /// <summary>
+    /// Slew to a place of date (true equator and equinox, as <see cref="MountReading.RightAscensionDeg"/>) and return
+    /// once settled, tracking the stars as after any slew. For targets whose place is computed for the moment (a
+    /// satellite's): a J2000 slew would have the host add aberration that is the stars', not theirs.
+    /// </summary>
+    Task SlewOfDateAsync(double raDeg, double decDeg, CancellationToken cancellationToken) {
+        var (ra, dec) = Sky.Frames.ToJ2000(Timestamp.Now(), raDeg, decDeg);
+        return SlewAsync(ra, dec, cancellationToken);
+    }
 }
 
 public enum CameraActivity {
@@ -130,7 +190,9 @@ public sealed record CameraCapabilities(IReadOnlyList<(int X, int Y)> BinningMod
 /// <param name="Roi">The part of the sensor to read out (v9); null = the whole frame.</param>
 /// <param name="Gain">Camera gain; null = the camera's own.</param>
 /// <param name="Offset">Camera offset; null = the camera's own.</param>
-public sealed record ExposureRequest(double Seconds, string Filter, string TargetName, double RaJ2000Deg, double DecJ2000Deg, string TaskId, string TaskName, int FrameIndex, int FrameCount, int Attempt = 0, int? Binning = null, Roi? Roi = null, int? Gain = null, int? Offset = null);
+/// <param name="RaJ2000Deg">The target's J2000 place; for a followed target, its place at mid-exposure.</param>
+/// <param name="Cards">More header cards for the frame (a followed target's: see <see cref="Agent.FollowedFrame.Cards"/>); null = none.</param>
+public sealed record ExposureRequest(double Seconds, string Filter, string TargetName, double RaJ2000Deg, double DecJ2000Deg, string TaskId, string TaskName, int FrameIndex, int FrameCount, int Attempt = 0, int? Binning = null, Roi? Roi = null, int? Gain = null, int? Offset = null, IReadOnlyList<Imaging.FitsCard>? Cards = null);
 
 public interface ICameraDevice : IEndpointDevice {
     CameraReading Read();

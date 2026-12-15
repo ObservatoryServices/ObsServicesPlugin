@@ -115,6 +115,11 @@ internal sealed class TestAgent : ObservatoryAgent {
 
     protected override Task OnImageGrantAsync(ObsServices.Core.Protocol.ImageGrant grant) => IgnoreGrants ? Task.CompletedTask : base.OnImageGrantAsync(grant);
 
+    /// <summary>Take tasks here instead of on the fake rig, to look at what a task arrived as.</summary>
+    public Func<TaskHandle, Task>? TakeTask { get; set; }
+
+    protected override Task RunTaskAsync(TaskHandle handle) => TakeTask?.Invoke(handle) ?? base.RunTaskAsync(handle);
+
     protected override Task OnImageReleasedAsync(IReadOnlyList<ObsServices.Core.Imaging.SpoolEntry> entries) {
         lock (Released) {
             Released.AddRange(entries.Select(e => e.Hash));

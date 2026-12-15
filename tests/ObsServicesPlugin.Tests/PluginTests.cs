@@ -137,10 +137,59 @@ namespace ObsServicesPlugin.Tests {
             Assert.That(r.Connected, Is.True);
             Assert.That(r.State, Is.EqualTo(MountState.Tracking));
             Assert.That(r.SiderealTimeDeg, Is.EqualTo(90.0));
-            Assert.That(r.RightAscensionDeg, Is.EqualTo(82.5));
-            Assert.That(r.DeclinationDeg, Is.EqualTo(-5.4));
+            // a mount that works in J2000: of date is N.I.N.A.'s JNOW of what it reports
+            var jnow = new Coordinates(Angle.ByHours(5.5), Angle.ByDegree(-5.4), Epoch.J2000).Transform(Epoch.JNOW);
+            Assert.That(r.RightAscensionDeg, Is.EqualTo(jnow.RADegrees).Within(1e-6));
+            Assert.That(r.DeclinationDeg, Is.EqualTo(jnow.Dec).Within(1e-6));
+            Assert.That(r.RightAscensionDeg, Is.Not.EqualTo(82.5).Within(0.05), "precessed since J2000");
             Assert.That(r.RightAscensionJ2000Deg, Is.EqualTo(82.5).Within(1e-9));
             Assert.That(r.AltitudeDeg, Is.EqualTo(40.0));
+        }
+
+        [Test]
+        public void AMountThatWorksOfDateReadsAsItReports() {
+            var mediator = new Mock<ITelescopeMediator>();
+            mediator.Setup(m => m.GetInfo()).Returns(new TelescopeInfo {
+                Connected = true,
+                TrackingEnabled = false,
+                SiderealTime = 6.0,
+                RightAscension = 5.5,
+                Declination = -5.4,
+                Coordinates = new Coordinates(Angle.ByHours(5.5), Angle.ByDegree(-5.4), Epoch.JNOW),
+            });
+
+            var r = new NinaMount(mediator.Object).Read();
+
+            Assert.That(r.State, Is.EqualTo(MountState.Stopped));
+            Assert.That((r.RightAscensionDeg, r.DeclinationDeg), Is.EqualTo(((double?)82.5, (double?)-5.4)));
+        }
+
+        [Test]
+        public void DrivesAreWhatTheDriverCanDo() {
+            var mediator = new Mock<ITelescopeMediator>();
+            var info = new TelescopeInfo { Connected = true, TrackingModes = new List<NINA.Equipment.Interfaces.TrackingMode> { NINA.Equipment.Interfaces.TrackingMode.Sidereal, NINA.Equipment.Interfaces.TrackingMode.Lunar, NINA.Equipment.Interfaces.TrackingMode.Stopped } };
+            mediator.Setup(m => m.GetInfo()).Returns(() => info);
+            mediator.Setup(m => m.SetTrackingEnabled(It.IsAny<bool>())).Returns(true);
+            mediator.Setup(m => m.SetTrackingMode(It.IsAny<NINA.Equipment.Interfaces.TrackingMode>())).Returns(true);
+            mediator.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            var mount = new NinaMount(mediator.Object);
+
+            Assert.That(mount.Drives, Is.EqualTo(new[] { MountDrive.Sidereal, MountDrive.Lunar }), "N.I.N.A. lists stopped for every mount; this driver cannot turn tracking off");
+            info.CanSetTrackingEnabled = true;
+            Assert.That(mount.Drives, Is.EqualTo(new[] { MountDrive.Sidereal, MountDrive.Lunar, MountDrive.Stopped }));
+
+            mount.SetDriveAsync(MountDrive.Stopped, default).Wait();
+            mediator.Verify(m => m.SetTrackingEnabled(false));
+            mount.SetDriveAsync(MountDrive.Lunar, default).Wait();
+            mediator.Verify(m => m.SetTrackingMode(NINA.Equipment.Interfaces.TrackingMode.Lunar));
+
+            // a fixed target after a lunar-rate one is tracked at the stars' rate again
+            mount.SlewAsync(100, 20, default).Wait();
+            mediator.Verify(m => m.SetTrackingMode(NINA.Equipment.Interfaces.TrackingMode.Sidereal), Times.Once());
+
+            // a slew of date goes to N.I.N.A. as JNOW, untouched
+            mount.SlewOfDateAsync(120, -6, default).Wait();
+            mediator.Verify(m => m.SlewToCoordinatesAsync(It.Is<Coordinates>(c => c.Epoch == Epoch.JNOW && Math.Abs(c.RADegrees - 120) < 1e-9 && Math.Abs(c.Dec + 6) < 1e-9), It.IsAny<CancellationToken>()));
         }
 
         [Test]

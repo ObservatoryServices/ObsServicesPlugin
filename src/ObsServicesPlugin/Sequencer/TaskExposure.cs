@@ -17,6 +17,7 @@ using NINA.Sequencer.Utility;
 using NINA.Sequencer.Validations;
 using NINA.WPF.Base.Interfaces.Mediator;
 using NINA.WPF.Base.Interfaces.ViewModel;
+using ObsServices.Core.Agent;
 using ObsServices.Core.Protocol;
 using ObsServicesPlugin.Nina;
 
@@ -53,8 +54,20 @@ public class TaskExposure : SequenceItem, IExposureItem, IValidatable {
     /// <summary>The task slot the next exposure fills, set by Run next observation; null for an exposure of no task.</summary>
     public (string TaskId, int Index, int Attempt)? Slot { get; set; }
 
-    /// <summary>What a frame is of, as it stood when its exposure started.</summary>
-    public sealed record Subject(string? TargetName, Coordinates? Coordinates, double PositionAngle, (string TaskId, int Index, int Attempt)? Slot);
+    /// <summary>
+    /// The next exposure is of a followed target (a satellite), readied by the agent: the frame records its place at
+    /// mid-exposure and how the mount followed it. Set by Run next observation; null otherwise.
+    /// </summary>
+    public FollowedFrame? Followed { get; set; }
+
+    /// <summary>What a frame is of, as it stood when its exposure started; <paramref name="Cards"/> are more header cards for it.</summary>
+    public sealed record Subject(string? TargetName, Coordinates? Coordinates, double PositionAngle, (string TaskId, int Index, int Attempt)? Slot, IReadOnlyList<ObsServices.Core.Imaging.FitsCard>? Cards = null) {
+        /// <summary>The subject of a followed target's frame: its place at mid-exposure, and the cards saying how it was followed.</summary>
+        public Subject Following(FollowedFrame? followed) => followed == null ? this : this with {
+            Coordinates = new Coordinates(Angle.ByDegree(followed.Middle.RaJ2000Deg), Angle.ByDegree(followed.Middle.DecJ2000Deg), Epoch.J2000),
+            Cards = followed.Cards,
+        };
+    }
 
     /// <summary>
     /// The target and the slot now, by value. A frame is processed in the background after its exposure step has
@@ -89,6 +102,7 @@ public class TaskExposure : SequenceItem, IExposureItem, IValidatable {
             meta.GenericHeaders.Add(new StringMetaDataHeader(NinaCamera.TaskKey, slot.TaskId, "observatory service task"));
             meta.GenericHeaders.Add(new IntMetaDataHeader(NinaCamera.FrameKey, slot.Index, "exposure number within the task, 0-based"));
             meta.GenericHeaders.Add(new IntMetaDataHeader(NinaCamera.AttemptKey, slot.Attempt, "starts of the task before this run"));
+            NinaCamera.AddCards(meta, subject.Cards);
         }
     }
 
@@ -182,7 +196,7 @@ public class TaskExposure : SequenceItem, IExposureItem, IValidatable {
     public override async Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
         var info = cameraMediator.GetInfo();
         // by value, now: the processing below outlives this step
-        var subject = SubjectOf(RetrieveTarget(Parent)?.Target, Slot);
+        var subject = SubjectOf(RetrieveTarget(Parent)?.Target, Slot).Following(Followed);
         var bin = binning ?? (info is { Connected: true, BinX: > 0, BinY: > 0 } ? new BinningMode(info.BinX, info.BinY) : new BinningMode(1, 1));
         var capture = new CaptureSequence(ExposureTime, ImageType, null, bin, 1) {
             Gain = Gain,

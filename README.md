@@ -16,8 +16,10 @@ src/ObsServices.Core          net10.0, no N.I.N.A. or WPF: the agent protocol (P
                               task dispatch, command acks, the frame spool and its uploads), the device interfaces
                               a host implements (Devices/), the generic agent that drives them
                               (Agent/ObservatoryAgent.cs: manifest binding, telemetry mapping, task execution,
-                              commands, frame announcements) and Imaging/ (FITS decoding, the pixel hash, statistics,
-                              previews, the on-disk spool, the resumable uploader). Builds and tests anywhere.
+                              commands, frame announcements; Agent/Follower.cs keeps a mount on a moving target),
+                              Sky/ (SGP4, element lines, frames of date, a satellite's place over the site) and Imaging/
+                              (FITS decoding, the pixel hash, statistics, previews, the on-disk spool, the resumable
+                              uploader). Builds and tests anywhere.
 src/ObsServicesPlugin         net10.0-windows: the N.I.N.A. plugin. Plugin.cs is the manifest and agent host (settings,
                               connect/disconnect, options page in Options.xaml); Nina/ implements the core's device
                               interfaces over N.I.N.A.'s mediators (mount, camera + image save pipeline, filter wheel,
@@ -51,7 +53,8 @@ tests/ObsServicesPlugin.Tests N.I.N.A.-hosted tests; need the Windows desktop ru
    change filter, expose through the imaging mediator and the normal image save pipeline, report frames and
    progress on the task entity. Cancel aborts the exposure. Commands stop, park, unpark, open/close roof and
    safe map to the matching mediator calls; `set_time_scale` is acked as unsupported. Tasks that carry a
-   program run through N.I.N.A.'s sequencer instead (next section).
+   program run through N.I.N.A.'s sequencer instead (next section). A satellite is followed frame by frame instead
+   of slewed to once (*Satellites* below).
 
 ## Running tasks from the Advanced Sequencer
 
@@ -264,6 +267,54 @@ The service may run on several machines (nodes), and the plugin reaches whicheve
 - **telemetry's record and the log lines go to the node the plugin is connected to**. A request that makes no
   progress for 20 s is given up and sent again. The hour's five-minute segments are kept until the hour's block is
   written, and after every connection each one is asked about (`HEAD`) and sent to a node that lacks it.
+
+## Satellites (`target:tle`)
+
+The agent follows Earth satellites itself: its `hello` lists `target:tle`, so the service hands it a satellite's
+element lines (not a table of places, not a fixed place). The plugin propagates them with its own SGP4, a port of the
+`sgp4` crate the service uses, checked against that crate's verification set. It places the satellite from where
+N.I.N.A.'s profile says the site is (Options › General › Astrometry: latitude, longitude, elevation), so set those right.
+
+- **One follower for anything that moves.** It measures how fast the target moves against each drive the mount has:
+  sidereal; the driver's lunar, solar and King rates; and stopped, when the driver can turn tracking off. It puts the
+  mount in the drive the target moves least under. A geostationary satellite hangs over the site, so its drive is
+  **stopped**. One kept on station then drifts about a hundredth of an arcsecond a second; one inclined 5° drifts
+  about 1.3″/s. Geostationary satellites are not a special case: a lower orbit goes the same way and is re-pointed as
+  often as it runs off.
+- **Before each frame** the follower predicts where the mount and the satellite will be at mid-exposure. It
+  re-points when they would be further apart than *Same target within* (1′). A slew is given in coordinates of date
+  (N.I.N.A.'s JNOW). A J2000 slew would have N.I.N.A. add the stars' aberration, which a satellite does not have. A
+  slew leaves the mount tracking until the drive is set, so the follower aims ahead by what it has learned re-pointing
+  costs this mount (settling, slew speed). It tries up to four times a frame.
+- **Smear is reported, never refused.** When following starts, and whenever the drive changes, a task event gives
+  the drive, the drift rate and the smear over a frame; every frame records them too.
+- **The minimum altitude.** A satellite below the task's minimum altitude is waited for until the task's `latest`;
+  if it does not rise by then, the task fails. A frame that would end after the satellite has set fails the task, so
+  the service can try again at the next pass with the frames it already holds.
+- **The frame** carries the satellite's J2000 place at mid-exposure as its target coordinates (`OBJCTRA`/`OBJCTDEC`)
+  and these cards:
+  - `NORADID`, `TLEEPOCH`;
+  - `TGTTIME`, the moment the place is for (the planned mid-exposure);
+  - `TGTALT`, `TGTAZ`, `TGTRANGE` (km), `TGTLIT` (in sunlight);
+  - `MNTDRIVE` (`stopped`, `sidereal`…), `DRIFT` (″/s against the mount), `SMEAR` (″ over the exposure);
+  - `AIMOFF`, the predicted offset between mount and satellite (″).
+- **After the task** the mount is left as it is: stopped, on the satellite. The next task on the same satellite keeps
+  what the follower learned. A fixed target afterwards is slewed to and tracked as usual; a non-sidereal rate is put
+  back to sidereal.
+- **From the Advanced Sequencer** a satellite is the plugin's to follow:
+  - *Acquire target* does not run for it (Slew and Center would go to the task's reference position, a fixed place).
+  - The Observation steps run **without the triggers above**: a dither, a re-centre or an autofocus run would move the
+    mount off the satellite, or take frames against trailing stars.
+  - *Before exposures* and *After exposures* run as for any task.
+  - The same target means the same satellite, by NORAD number.
+  - A program cannot follow a satellite: such a task fails, with that reason.
+- **The aim reticle** follows the satellite while a task follows it.
+
+The place is geometric, with no refraction (as N.I.N.A.'s JNOW has none, so the mount treats it as it treats a star's)
+and no light-time (a few arcseconds for a low orbit, nothing for a geostationary one). Not yet:
+- custom rates, so a mount that takes right ascension and declination rates could hold any satellite still;
+- mounts that take element lines themselves;
+- correcting from the frames (closed loop).
 
 ## Commands, slow sets and the camera's cooler
 

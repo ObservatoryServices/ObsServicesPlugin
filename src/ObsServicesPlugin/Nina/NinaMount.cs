@@ -1,9 +1,11 @@
 using NINA.Astrometry;
 using NINA.Core.Model;
+using NINA.Equipment.Interfaces;
 using NINA.Equipment.Interfaces.Mediator;
 using NINA.Profile.Interfaces;
 using ObsServices.Core;
 using ObsServices.Core.Devices;
+using ObsServices.Core.Sky;
 
 namespace ObsServicesPlugin.Nina;
 
@@ -12,6 +14,8 @@ public sealed class NinaMount : IMountDevice {
     private static readonly IProgress<ApplicationStatus> NoProgress = new Progress<ApplicationStatus>();
     private readonly ITelescopeMediator telescope;
     private readonly IProfileService? profiles;
+    // a rate other than sidereal was set here: the driver keeps it through stopping, starting and slewing
+    private bool offSidereal;
 
     public NinaMount(ITelescopeMediator telescope, IProfileService? profiles = null) {
         this.telescope = telescope;
@@ -43,6 +47,14 @@ public sealed class NinaMount : IMountDevice {
             var j2000 = info.Coordinates.Transform(Epoch.J2000);
             raJ2000 = j2000.RADegrees;
             decJ2000 = j2000.Dec;
+
+            if (info.Coordinates.Epoch != Epoch.JNOW) {
+                // a mount that works in J2000: of date is N.I.N.A.'s JNOW of it, the frame slews of date are given in, so
+                // a place slewed to of date reads back as itself
+                var jnow = info.Coordinates.Transform(Epoch.JNOW);
+                ra = jnow.RADegrees;
+                dec = jnow.Dec;
+            }
         }
 
         double? alt = double.IsNaN(info.Altitude) ? null : info.Altitude;
@@ -55,8 +67,81 @@ public sealed class NinaMount : IMountDevice {
         return new MountReading(true, state, lst, ra, dec, raJ2000, decJ2000, alt, az, pierSide);
     }
 
+    /// <summary>Where the site is, as N.I.N.A.'s profile has it (Options › General › Astrometry); null without a profile.</summary>
+    public SiteLocation? Location => profiles?.ActiveProfile?.AstrometrySettings is { } a ? new SiteLocation(a.Latitude, a.Longitude, a.Elevation) : null;
+
+    /// <summary>
+    /// Sidereal, the other rates the driver lists, and stopped when it can turn tracking off. (N.I.N.A. lists stopped
+    /// for every mount; whether the driver can do it is <c>CanSetTracking</c>.)
+    /// </summary>
+    public IReadOnlyList<MountDrive> Drives {
+        get {
+            var info = telescope.GetInfo();
+            var drives = new List<MountDrive> { MountDrive.Sidereal };
+
+            if (info is not { Connected: true }) {
+                return drives;
+            }
+
+            foreach (var mode in info.TrackingModes ?? Array.Empty<TrackingMode>()) {
+                switch (mode) {
+                    case TrackingMode.Lunar:
+                        drives.Add(MountDrive.Lunar);
+                        break;
+                    case TrackingMode.Solar:
+                        drives.Add(MountDrive.Solar);
+                        break;
+                    case TrackingMode.King:
+                        drives.Add(MountDrive.King);
+                        break;
+                }
+            }
+
+            if (info.CanSetTrackingEnabled) {
+                drives.Add(MountDrive.Stopped);
+            }
+
+            return drives;
+        }
+    }
+
+    public Task SetDriveAsync(MountDrive to, CancellationToken cancellationToken) {
+        var ok = to switch {
+            MountDrive.Stopped => telescope.SetTrackingEnabled(false),
+            MountDrive.Lunar => telescope.SetTrackingMode(TrackingMode.Lunar),
+            MountDrive.Solar => telescope.SetTrackingMode(TrackingMode.Solar),
+            MountDrive.King => telescope.SetTrackingMode(TrackingMode.King),
+            _ => telescope.SetTrackingMode(TrackingMode.Sidereal),
+        };
+
+        if (!ok) {
+            throw new InvalidOperationException($"N.I.N.A. could not set the mount to {MountDrives.Describe(to)}");
+        }
+
+        if (to != MountDrive.Stopped) {
+            offSidereal = to != MountDrive.Sidereal;
+        }
+
+        return Task.CompletedTask;
+    }
+
     public async Task SlewAsync(double raJ2000Deg, double decJ2000Deg, CancellationToken cancellationToken) {
-        var coordinates = new Coordinates(Angle.ByDegree(raJ2000Deg), Angle.ByDegree(decJ2000Deg), Epoch.J2000);
+        await SlewToAsync(new Coordinates(Angle.ByDegree(raJ2000Deg), Angle.ByDegree(decJ2000Deg), Epoch.J2000), cancellationToken);
+
+        if (offSidereal) {
+            // a slew turns tracking on but keeps the rate: a fixed target after a followed one is tracked at the stars'
+            await SetDriveAsync(MountDrive.Sidereal, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// N.I.N.A.'s JNOW is the true equator and equinox of date: a mount that works in it is given these as they are; one
+    /// that works in J2000 is given them through N.I.N.A.'s conversion and adds back what it takes away.
+    /// </summary>
+    public Task SlewOfDateAsync(double raDeg, double decDeg, CancellationToken cancellationToken) =>
+        SlewToAsync(new Coordinates(Angle.ByDegree(raDeg), Angle.ByDegree(decDeg), Epoch.JNOW), cancellationToken);
+
+    private async Task SlewToAsync(Coordinates coordinates, CancellationToken cancellationToken) {
         // The mediator transforms to the mount's equatorial system and waits for the slew to settle.
         var ok = await telescope.SlewToCoordinatesAsync(coordinates, cancellationToken);
 

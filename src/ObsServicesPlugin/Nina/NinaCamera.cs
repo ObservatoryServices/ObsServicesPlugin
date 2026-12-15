@@ -309,6 +309,27 @@ public sealed class NinaCamera : ICameraDevice {
 
     public const string AttemptKey = "OBSTRY";
 
+    /// <summary>Header cards the core made for a frame (a followed target's) as N.I.N.A. metadata, which its writers put in every header.</summary>
+    public static void AddCards(ImageMetaData meta, IEnumerable<ObsServices.Core.Imaging.FitsCard>? cards) {
+        foreach (var card in cards ?? Array.Empty<ObsServices.Core.Imaging.FitsCard>()) {
+            var comment = card.Comment ?? string.Empty;
+            IGenericMetaDataHeader? header = card.Value switch {
+                string text => new StringMetaDataHeader(card.Key, text, comment),
+                bool flag => new BoolMetaDataHeader(card.Key, flag, comment),
+                int n => new IntMetaDataHeader(card.Key, n, comment),
+                long n when n is >= int.MinValue and <= int.MaxValue => new IntMetaDataHeader(card.Key, (int)n, comment),
+                long n => new StringMetaDataHeader(card.Key, n.ToString(System.Globalization.CultureInfo.InvariantCulture), comment),
+                double x => new DoubleMetaDataHeader(card.Key, x, comment),
+                float x => new DoubleMetaDataHeader(card.Key, x, comment),
+                _ => null,
+            };
+
+            if (header != null) {
+                meta.GenericHeaders.Add(header);
+            }
+        }
+    }
+
     public async Task ExposeAsync(ExposureRequest request, CancellationToken cancellationToken) {
         // The filter wheel is driven by the agent before the exposure, so no FilterType here.
         var sequence = CaptureFor(request.Seconds, request.Binning, request.Gain, request.Offset, request.Roi, camera.GetInfo(), request.FrameIndex + 1, request.FrameCount);
@@ -331,6 +352,7 @@ public sealed class NinaCamera : ICameraDevice {
             imageData.MetaData.GenericHeaders.Add(new StringMetaDataHeader(TaskKey, request.TaskId, "observatory service task"));
             imageData.MetaData.GenericHeaders.Add(new IntMetaDataHeader(FrameKey, request.FrameIndex, "exposure number within the task, 0-based"));
             imageData.MetaData.GenericHeaders.Add(new IntMetaDataHeader(AttemptKey, request.Attempt, "starts of the task before this run"));
+            AddCards(imageData.MetaData, request.Cards);
             var prepared = imaging.PrepareImage(imageData, new PrepareImageParameters(true, true), cancellationToken);
             await imageSave.Enqueue(imageData, prepared, progress, cancellationToken);
         } catch (OperationCanceledException) {
