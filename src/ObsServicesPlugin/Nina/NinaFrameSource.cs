@@ -150,8 +150,10 @@ public sealed class NinaFrameSource : IDisposable {
             }
 
             // N.I.N.A. writes names as ISO-8859-1, and FITS (and the service) take ASCII only: the copy shared is spelled
-            // in ASCII (the user's own file is left as N.I.N.A. wrote it)
-            var changed = Fits.AsciiHeader(bytes);
+            // in ASCII (the user's own file is left as N.I.N.A. wrote it). A string card is spelled again from the text
+            // N.I.N.A. made it from, as its encoding turns a ’ or ′ into a quote nothing doubled (a name ending in one
+            // leaves the string unclosed); the rest of the header byte by byte.
+            var changed = Fits.RespellStrings(bytes, WrittenCards(fits)).Concat(Fits.AsciiHeader(bytes)).Distinct().ToList();
             List<string> news;
 
             lock (folded) {
@@ -175,6 +177,12 @@ public sealed class NinaFrameSource : IDisposable {
             Changed?.Invoke();
         }
     }
+
+    /// <summary>The header's cards in the order <see cref="FITS.Write"/> writes them, with each string card's value as given (its quotes not doubled).</summary>
+    public static IReadOnlyList<WrittenCard> WrittenCards(FITS fits) =>
+        fits.Header.HeaderCards
+            .Select(c => new WrittenCard(c.Key, c.Value?.TrimStart().StartsWith('\'') == true ? c.OriginalValue : null, c.Comment))
+            .ToList();
 
     /// <summary>N.I.N.A.'s own measurements once its processing is through; null when it fails, and the core measures the pixels itself.</summary>
     private static async Task<ImageStats?> StatsFrom(Task<IRenderedImage>? prepared) {

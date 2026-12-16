@@ -55,5 +55,37 @@ namespace ObsServicesPlugin.Tests {
             meta.GenericHeaders.Add(new NINA.Image.ImageData.IntMetaDataHeader(NinaCamera.AttemptKey, 2));
             Assert.That(NinaFrameSource.SlotOf(meta), Is.EqualTo(("task-1", (int?)4, (int?)2)));
         }
+
+        [Test]
+        public void ATargetNameEndingInAPrimeIsSharedWithItsStringClosed() {
+            var meta = new NINA.Image.ImageData.ImageMetaData();
+            meta.Target.Name = "00h 45.9m \u221224\u00b0 57.2\u2032";
+            meta.Telescope.Name = "Barnard\u2019s refractor";
+            meta.Image.ImageType = "LIGHT";
+            meta.Image.ExposureTime = 90;
+            var fits = new NINA.Image.FileFormat.FITS.FITS(new ushort[] { 1, 2, 3, 4, 5, 6 }, 3, 2);
+            fits.PopulateHeaderCards(meta);
+            byte[] bytes;
+
+            using (var ms = new System.IO.MemoryStream()) {
+                fits.Write(ms);
+                bytes = ms.ToArray();
+            }
+
+            // as N.I.N.A. writes it, the prime is a quote nothing doubled and the string runs off the card
+            var asWritten = bytes.ToArray();
+            ObsServices.Core.Imaging.Fits.AsciiHeader(asWritten);
+            Assert.That(Assert.Throws<ObsServices.Core.Imaging.FitsException>(() => ObsServices.Core.Imaging.Fits.ParseHeader(asWritten))!.Message,
+                Is.EqualTo("unterminated string in card OBJECT"));
+
+            var changed = ObsServices.Core.Imaging.Fits.RespellStrings(bytes, NinaFrameSource.WrittenCards(fits));
+            ObsServices.Core.Imaging.Fits.AsciiHeader(bytes);
+
+            Assert.That(changed, Does.Contain("OBJECT").And.Contain("TELESCOP"));
+            var header = ObsServices.Core.Imaging.Fits.ParseHeader(bytes).Header;
+            Assert.That(header["OBJECT"]!.GetValue<string>(), Is.EqualTo("00h 45.9m -24d 57.2'"));
+            Assert.That(header["TELESCOP"]!.GetValue<string>(), Is.EqualTo("Barnard's refractor"));
+            Assert.That(header["IMAGETYP"]!.GetValue<string>(), Is.EqualTo("LIGHT"));
+        }
     }
 }
