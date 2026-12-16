@@ -7,6 +7,7 @@ using NINA.Profile;
 using NINA.Profile.Interfaces;
 using NUnit.Framework;
 using ObsServices.Core.Devices;
+using ObsServices.Core.Pilot;
 using ObsServicesPlugin.Nina;
 
 namespace ObsServicesPlugin.Tests {
@@ -255,6 +256,32 @@ namespace ObsServicesPlugin.Tests {
 
             mediator.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
             Assert.ThrowsAsync<InvalidOperationException>(() => mount.SlewAsync(0, 0, default));
+        }
+
+        [Test]
+        public async Task SlewsNinaMakesOnItsOwnAreSaidAndOursAreNot() {
+            var mediator = new Mock<ITelescopeMediator>();
+            static Coordinates J2000(double ra, double dec) => new(Angle.ByDegree(ra), Angle.ByDegree(dec), Epoch.J2000);
+            // N.I.N.A. says a slew settled from inside it, ours as much as its own
+            mediator.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>()))
+                .Callback<Coordinates, CancellationToken>((c, _) => mediator.Raise(m => m.Slewed += null, mediator.Object, new MountSlewedEventArgs(J2000(0, 0), c)))
+                .ReturnsAsync(true);
+            var mount = new NinaMount(mediator.Object);
+            var heard = new List<HostSlew>();
+            mount.HostSlewed += heard.Add;
+
+            await mount.SlewAsync(10, 20, default);
+            await mount.SlewOfDateAsync(10, 20, default);
+            Assert.That(heard, Is.Empty, "the agent's own slews are the agent's to keep");
+
+            // its centring, say: given of date, said in J2000
+            var to = new Coordinates(Angle.ByDegree(31), Angle.ByDegree(41), Epoch.JNOW).Transform(Epoch.J2000);
+            mediator.Raise(m => m.Slewed += null, mediator.Object, new MountSlewedEventArgs(J2000(30, 40), new Coordinates(Angle.ByDegree(31), Angle.ByDegree(41), Epoch.JNOW)));
+            Assert.That(heard, Has.Count.EqualTo(1));
+            Assert.That(heard[0].ToRaJ2000Deg, Is.EqualTo(to.RADegrees).Within(1e-6));
+            Assert.That(heard[0].ToDecJ2000Deg, Is.EqualTo(to.Dec).Within(1e-6));
+            Assert.That(heard[0].FromRaJ2000Deg, Is.EqualTo(30.0).Within(1e-9));
+            Assert.That(heard[0].FromDecJ2000Deg, Is.EqualTo(40.0).Within(1e-9));
         }
     }
 }

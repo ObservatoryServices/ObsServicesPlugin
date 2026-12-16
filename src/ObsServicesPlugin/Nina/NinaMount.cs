@@ -6,6 +6,7 @@ using NINA.Equipment.Interfaces.Mediator;
 using NINA.Profile.Interfaces;
 using ObsServices.Core;
 using ObsServices.Core.Devices;
+using ObsServices.Core.Pilot;
 using ObsServices.Core.Sky;
 
 namespace ObsServicesPlugin.Nina;
@@ -19,10 +20,36 @@ public sealed class NinaMount : IMountDevice {
     private bool offSidereal;
     // the driver whose own word on what it can do was last logged; null while none is connected
     private string? described;
+    // slews of ours under way: N.I.N.A. says each of them settled too, and they are not the host's
+    private int ours;
 
     public NinaMount(ITelescopeMediator telescope, IProfileService? profiles = null) {
         this.telescope = telescope;
         this.profiles = profiles;
+        telescope.Slewed += OnSlewed;
+    }
+
+    /// <summary>
+    /// A slew N.I.N.A. made that was not asked for through here (its centring, its sequencer, a person at its screen),
+    /// once it has settled: where to and where from, J2000. Syncs and meridian flips are not slews to N.I.N.A. and are
+    /// not said.
+    /// </summary>
+    public event Action<HostSlew>? HostSlewed;
+
+    private Task OnSlewed(object sender, MountSlewedEventArgs e) {
+        if (Volatile.Read(ref ours) > 0 || e.To == null) {
+            return Task.CompletedTask;
+        }
+
+        try {
+            var to = e.To.Transform(Epoch.J2000);
+            var from = e.From?.Transform(Epoch.J2000);
+            HostSlewed?.Invoke(new HostSlew(to.RADegrees, to.Dec, from?.RADegrees, from?.Dec));
+        } catch (Exception ex) {
+            Logger.Warning($"[ObsServices] a slew N.I.N.A. made could not be kept in the pointing journal: {ex.Message}");
+        }
+
+        return Task.CompletedTask;
     }
 
     public EndpointInfo? Endpoint => NinaEndpoint.Of(telescope.GetInfo(), () => telescope.GetDevice() as NINA.Equipment.Interfaces.IDevice, profiles?.ActiveProfile?.TelescopeSettings?.Id);
@@ -194,8 +221,15 @@ public sealed class NinaMount : IMountDevice {
         SlewToAsync(new Coordinates(Angle.ByDegree(raDeg), Angle.ByDegree(decDeg), Epoch.JNOW), cancellationToken);
 
     private async Task SlewToAsync(Coordinates coordinates, CancellationToken cancellationToken) {
-        // The mediator transforms to the mount's equatorial system and waits for the slew to settle.
-        var ok = await telescope.SlewToCoordinatesAsync(coordinates, cancellationToken);
+        bool ok;
+        Interlocked.Increment(ref ours);
+
+        try {
+            // The mediator transforms to the mount's equatorial system and waits for the slew to settle.
+            ok = await telescope.SlewToCoordinatesAsync(coordinates, cancellationToken);
+        } finally {
+            Interlocked.Decrement(ref ours);
+        }
 
         if (!ok) {
             throw new InvalidOperationException("N.I.N.A. refused the slew (mount parked, disconnected, or below the horizon?)");

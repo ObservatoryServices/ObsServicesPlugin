@@ -25,6 +25,7 @@ src/ObsServices.Core          net10.0, no N.I.N.A. or WPF: the agent protocol (P
                               a host implements (Devices/), the generic agent that drives them
                               (Agent/ObservatoryAgent.cs: manifest binding, telemetry mapping, task execution,
                               commands, frame announcements; Agent/Follower.cs keeps a mount on a moving target),
+                              Pilot/ (OTA_pilot: every slew goes through it; the pointing journal),
                               Sky/ (SGP4, element lines, frames of date, a satellite's place over the site) and Imaging/
                               (FITS decoding, the pixel hash, statistics, previews, the on-disk spool, the resumable
                               uploader). Builds and tests anywhere.
@@ -344,6 +345,23 @@ and no light-time (a few arcseconds for a low orbit, nothing for a geostationary
 - custom rates, so a mount that takes right ascension and declination rates could hold any satellite still;
 - mounts that take element lines themselves;
 - correcting from the frames (closed loop).
+
+## The pointing journal (OTA_pilot)
+
+OTA_pilot (`src/ObsServices.Core/Pilot/`) is to own putting the telescope where it is wanted: aiming by what it has
+learned of this mount, measuring where a slew landed, and correcting. The plan is in `docs/PLAN.md` ("OTA_pilot").
+For now it keeps the record it will learn from, the **pointing journal**:
+- **Where**: `%LOCALAPPDATA%\NINA\ObsServices\pointing\`, one file a night (`pointing-2026-12-15.jsonl` is the
+  night that began on the evening of the 15th, noon to noon local time). One for the machine; never sent anywhere.
+- **What**: a line of JSON for each
+  - **slew**: who asked (`task`, `goto`, `follow`, or `host` for N.I.N.A.'s own: its centring, its sequencer, a person
+    at its screen), the place asked for, what the mount said before and after, the time it took, and why it failed
+    if it did;
+  - **frame** (lights and snapshots): the pixel hash the service knows it by, so the service's solve of it can be put
+    beside it; the slew it was taken after and how long after; and the header cards that bear on pointing (the
+    mount's and target's places, pier side, alt/az, focus and temperatures, the site, a followed target's cards).
+- Frames are kept only when the agent announces them: while connected, with sharing on.
+- A journal that cannot write says so once in N.I.N.A.'s log; nothing else stops.
 
 ## Commands, slow sets and the camera's cooler
 

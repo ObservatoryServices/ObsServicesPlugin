@@ -957,3 +957,135 @@ these are properties, not messages); the plugin's side done here.
     able to follow.
 - Not yet: `rates` as a way to follow (phase 2: `SetCustomTrackingRate`, a real limit); the current drive as a value
   of `drives`; `native`.
+
+## OTA_pilot: putting the telescope where it is wanted (planned 2026-12-15; the journal done)
+
+**One problem, not several features.** Satellite acquisition, centring, the follower, solving frames taken at the end
+of a slew or of trailed stars, and mount modelling are all one question: where to send the mount so that the target
+lands where it is wanted, and how to know it did. OTA_pilot is the module that owns that question
+(`ObsServices.Core.Pilot`). It is platform-neutral and tested on Linux. It reaches the mount, the camera and a solver
+through narrow host interfaces (as `IMountDevice` does now). Its real-time loops run in the plugin, next to the
+hardware. Learning from the record may run anywhere, the service included.
+
+**Why now.** In testing, satellite slews landed about 14′ off, consistently: the target sat in a corner of the frame
+or off it. Centring by plate solve is skipped for satellites (the target moves), so their pointing rests on the
+mount's own model alone. Two explanations fit and the record will tell them apart:
+- the mount's raw pointing error, which N.I.N.A.'s centring hides on ordinary targets;
+- a clock or longitude mismatch between APCC and N.I.N.A.: 14′ is 56 s of time or 0.23° of longitude. A geostationary
+  satellite sits at a fixed hour angle and takes the whole of such an error.
+
+### Four layers
+
+1. **Measurement: where the OTA really points.** Each of these says "the true pointing at time t":
+   - an ordinary solve;
+   - a solve of trailed stars (all stars share one motion; collapse each trail to a point);
+   - a solve of a frame exposed through the end of a slew (each star a trail with a bright head where it came to rest);
+   - finding the satellite itself in its frame, which corrects the elements' error as well as the mount's.
+2. **The journal.** Every slew and every measurement, with its context. Done; see below.
+3. **The model.** It predicts where a command will really land, and how sure it is. It is learned from the journal.
+4. **Control.**
+   - Acquire: aim by the model, measure, correct, until within tolerance.
+   - Follow: the follower moves in here.
+   - Closed loop: correct from each frame.
+
+### The model: physics first, then learned on top
+
+- **A classical pointing model** has the terms TPoint fits (about 6 to 20): axis zero points, collimation, the axes
+  not square, polar misalignment, tube flexure. It fits from 20 to 50 solves and is sensible across the sky.
+- **What it leaves** is learned: a Gaussian process while measurements are few (its uncertainty tells the pilot when
+  to solve rather than trust its aim), a small neural network once the journal holds enough.
+- **The odd cases depend on history, not only on where the mount points**:
+  - backlash depends on the direction of approach;
+  - a loose OTA shifts with the poses before;
+  - flexure and focus move with temperature.
+
+  So the inputs include the approach, the previous pose, the time since a flip and the temperature. What is truly
+  random (an OTA that slips) no model predicts. It can learn how large it usually is, and a measurement catches it.
+  The model is the first guess; fast measurement does the rest. That is why measurement is the layer that matters most.
+- **The mount's own model.** APCC's (APPM) already corrects. Ours learns what is left after it, and must notice when
+  what it learned goes stale: APPM rebuilt, the OTA collimated or remounted (the residuals jump). The other way,
+  turning the mount's model off and owning the whole of it, is a later choice.
+
+### Solvers
+
+- **N.I.N.A.'s solver, for ordinary solves.**
+  - N.I.N.A. does not bundle ASTAP; ASTAP is its default solver, found at `%programfiles%\astap\astap.exe` or the path
+    under Options › Plate Solving.
+  - The plugin can take `IPlateSolverFactory` in its constructor. `GetPlateSolver(profile.ActiveProfile.PlateSolveSettings)`
+    gives whichever solver the person set up, with their settings. Set `DisableNotifications`.
+  - Each solve writes a FITS file and starts a process: fine for acquisition, too slow for a real-time loop.
+- **ASTAP run directly**: from the profile's `ASTAPLocation`, when its own options are wanted (`-extract` writes the
+  stars it found). It has a Linux build (`astap-cli`), so this could be tested here.
+- **Trails**: ASTAP expects round stars and, as far as found, takes no star list. So trails are collapsed here first.
+  Then either a synthetic point-star picture is solved by any solver, or the points are matched against a catalogue
+  directly. The pointing is known to within a degree, so the match is small: milliseconds, in-process, no file. The
+  catalogue: ASTAP's own database if its format proves practical to read, or a small one shipped with the plugin.
+- **The service solves too** (telescope_control `solving.rs`: every light, by its workers, with its own solver). The
+  solution is kept on the frame's record, `/api/sites/{site}/images/{hash}` → `solve`: centre, scale, rotation, WCS,
+  matched stars, rms. A satellite's frame is solved there from its stars' trails, told where the mount said it
+  pointed as the shutter opened and closed. The pointing error goes to the instrument as `pointing_error_arcmin`
+  (`_ra_`, `_dec_`, east and north positive), but only for a frame solved soon after it was taken, and never for one
+  solved from its trails. That is minutes after the fact, and only for frames that are shared; the pilot's own
+  measurements are for acting on now.
+
+### Order
+
+1. **The journal** (done, below).
+2. **The acquisition solve plus a learned offset**: satellites are its first user. Solve a frame on arrival, through
+   N.I.N.A.'s solver; keep the offset by region of the sky and pier side; aim by it.
+3. **Trails to points**: frames at the end of a slew, and of satellites.
+4. **The physical model with a learned residual.**
+5. **A neural network**, once the journal holds enough for it to beat step 4.
+
+### The pointing journal (done 2026-12-15)
+
+- **What** (`PointingJournal`, `OtaPilot`; `src/ObsServices.Core/Pilot/`): a JSON line for each slew and each frame,
+  in a file a night. `pointing-2026-12-15.jsonl` holds the night that began on the evening of the 15th, local time,
+  noon to noon. Appended as it happens, never rewritten; kinds and fields are only ever added, and a reader skips what
+  it does not know.
+- **Where**: `%LOCALAPPDATA%\NINA\ObsServices\pointing\` (`Plugin.PointingDirectory`). One for the machine, since it is
+  the record of this mount and telescope whichever service or site they are connected to. Never sent anywhere.
+  There is no cap: about a kilobyte a slew or frame, a megabyte or so a night.
+- **Slews** (`"kind":"slew"`):
+  - `by`: `task`, `goto` or `follow` (the agent's, through `OtaPilot.SlewAsync`), or `host`;
+  - `task_id`, `target`;
+  - `asked` and `asked_frame` (`j2000`, or `date` for a follower's);
+  - `then_drive` (the follower's: `stopped`…);
+  - `started_at`, `at` (settled or failed), `distance_deg`;
+  - `before` and `after`: the whole mount reading (both places, alt/az, sidereal time, pier side, state);
+  - `error` (`cancelled`, or the message) for a slew that did not get there. It is still kept, and still thrown.
+- **The host's slews**: N.I.N.A.'s `ITelescopeMediator.Slewed`, for every slew that was not asked for through
+  `NinaMount`: its centring, its sequencer, a person at its screen. Kept with `from` and `asked` (J2000) and `after`;
+  N.I.N.A. says nothing until a slew has settled, so they have no `started_at` and no `before`. Kept whether or not
+  the agent is connected.
+- **Frames** (`"kind":"frame"`), through `ObservatoryAgent.AnnounceFrameAsync`:
+  - `hash`, the service's name for the frame: its solve joins here;
+  - `image_kind`, `exposure_s`, `task_id`, `frame_index`, `filter`;
+  - `slew_id` and `since_slew_s`: the last slew that had settled when the shutter opened. Sixteen slews are
+    remembered, since N.I.N.A. may save a frame after the next slew has begun;
+  - `header`: the cards that bear on pointing (`PointingJournal.HeaderKeys`):
+    - the mount's and target's places (`RA`/`DEC`, `OBJCTRA`/`OBJCTDEC`);
+    - `PIERSIDE`, `CENTALT`/`CENTAZ`;
+    - the optics, focus and temperatures (`FOCPOS`, `FOCTEMP`, `AMBTEMP`…);
+    - the site;
+    - a WCS when the host solved the frame;
+    - a followed target's cards.
+
+  Bias, dark and flat frames point nowhere and are passed over. A frame is kept whether or not the spool takes it.
+  Only frames the agent announces are kept, so frames are not kept while sharing is off or the agent is not connected.
+- **A journal that cannot write** says so once in N.I.N.A.'s log and the options page, and again only after it has
+  written since. The slews and frames go on.
+- **Tests**:
+  - `PilotTests`: slews kept and read back as written, failed and cancelled ones, the host's, frames matched to the
+    slew before their shutter opened, nights from noon to noon in any zone, a journal that cannot write, lines that
+    are not entries.
+  - `FollowerTests.AFollowersSlewsGoThroughThePilotAndAreKeptAsItsOwn`.
+  - `ImageTests.FramesAreAnnouncedUploadedVerifiedAndReleased`: the task's slew and its two frames, end to end.
+  - `PluginTests.SlewsNinaMakesOnItsOwnAreSaidAndOursAreNot` (Windows).
+- **Not yet**:
+  - N.I.N.A.'s syncs. They change what the mount says without a slew, and N.I.N.A. raises no event for them. They
+    could be seen as a jump in the reading while tracking and not slewing.
+  - Meridian flips as their own entries (the pier side in each reading shows them).
+  - The plugin's own solves (step 2).
+  - Joining the service's solves to the journal, which needs a reader that asks the service for `/images/{hash}`.
+  - A setting to turn the journal off.
