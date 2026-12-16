@@ -57,6 +57,12 @@ public sealed class FitsImage {
 public readonly record struct FitsCard(string Key, object? Value, string? Comment = null);
 
 /// <summary>
+/// A header card as its writer held it before encoding it (see <see cref="Fits.RespellStrings"/>): <see cref="Value"/>
+/// the string a string card carries, its quotes not doubled; null for any other card.
+/// </summary>
+public readonly record struct WrittenCard(string Key, string? Value, string? Comment);
+
+/// <summary>
 /// FITS primary HDUs the way the service identifies frames (<c>docs/IMAGES.md</c>): a header parser, the
 /// pixel decoder, the <b>pixel hash</b> (SHA-256 over every pixel as little-endian <c>f32</c> after
 /// <c>BZERO</c>/<c>BSCALE</c>, row-major; the header is never hashed), a writer for 16-bit camera frames,
@@ -161,6 +167,67 @@ public static class Fits {
         }
 
         return changed;
+    }
+
+    /// <summary>
+    /// N.I.N.A. doubles the quotes in a string card's value, then encodes the card as ISO-8859-1 with .NET's best-fit
+    /// fallback, which spells a <c>’</c>, <c>‘</c> or <c>′</c> as a quote nothing doubled. The value then ends early,
+    /// or, when a name ends in one (<c>… 57.2′</c>), its closing quote reads as a doubled one and the string runs off
+    /// the card unclosed, and the service refuses the frame. N.I.N.A. also cuts a long value after doubling its
+    /// quotes, which may split a pair. This spells again in ASCII, in place, each string card that had a character
+    /// outside ASCII or whose string is not closed, from the text it was made from (<paramref name="cards"/>, in the
+    /// order written, one per 80 bytes from the start; <see cref="WrittenCard.Value"/> null for any other card). It
+    /// stops at the first card whose keyword is not where it should be. Returns the keywords of the cards spelled again.
+    /// </summary>
+    public static IReadOnlyList<string> RespellStrings(Span<byte> fits, IReadOnlyList<WrittenCard> cards) {
+        var changed = new List<string>();
+
+        for (var i = 0; i < cards.Count && (i + 1) * Card <= fits.Length; i++) {
+            var (key, value, comment) = cards[i];
+            var slot = fits.Slice(i * Card, Card);
+            var key8 = key.ToUpperInvariant().PadRight(8);
+
+            if (key8.Length != 8 || !Ascii.IsValid(key8) || !slot[..8].SequenceEqual(Encoding.ASCII.GetBytes(key8))) {
+                break;
+            }
+
+            if (value == null || (Ascii.IsValid(value) && (comment == null || Ascii.IsValid(comment)) && StringClosed(slot))) {
+                continue;
+            }
+
+            FormatCard(new FitsCard(key8.TrimEnd(), value, comment)).CopyTo(slot);
+            changed.Add(key8.TrimEnd());
+        }
+
+        return changed;
+    }
+
+    /// <summary>Whether a card's string value, if it has one, has its closing quote.</summary>
+    internal static bool StringClosed(ReadOnlySpan<byte> card) {
+        var i = 10;
+
+        while (i < card.Length && card[i] == ' ') {
+            i++;
+        }
+
+        if (i >= card.Length || card[i] != '\'') {
+            return true;
+        }
+
+        for (i++; i < card.Length; i++) {
+            if (card[i] != '\'') {
+                continue;
+            }
+
+            if (i + 1 < card.Length && card[i + 1] == '\'') {
+                i++;
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     // ISO-8859-1 0x80-0xFF, one ASCII character each: the C1 controls, then U+00A0 (no-break space) to U+00FF
@@ -437,8 +504,8 @@ public static class Fits {
 
     /// <summary>
     /// FITS headers are printable ASCII: typographic characters a target name may carry (minus, degree,
-    /// prime, dashes) become their ASCII readings, anything else <c>?</c>, and the text is cut to
-    /// <paramref name="maxLength"/> so a card keeps its closing quote.
+    /// prime, dashes, quotes) become their ASCII readings, an accented letter its unaccented self (as
+    /// <see cref="Latin1Fold"/>), anything else <c>?</c>, and the text is cut to <paramref name="maxLength"/>.
     /// </summary>
     public static string AsciiText(string s, int maxLength = MaxStringValue) {
         var sb = new StringBuilder(s.Length);
@@ -446,21 +513,36 @@ public static class Fits {
         foreach (var c in s) {
             if (c is >= ' ' and <= '~') {
                 sb.Append(c);
+            } else if (c is >= '\u0080' and <= 'ÿ') {
+                sb.Append(Latin1Fold[c - 128]);
             } else {
                 sb.Append(c switch {
                     '−' or '‐' or '‑' or '‒' or '–' or '—' => "-",
-                    '°' => "d",
-                    '′' or '‘' or '’' => "'",
-                    '″' or '“' or '”' => "\"",
-                    ' ' or ' ' or ' ' => " ",
-                    '×' => "x",
-                    'μ' or 'µ' => "u",
+                    '′' or '‘' or '’' or '‚' or '‛' => "'",
+                    '″' or '“' or '”' or '„' or '‟' => "\"",
+                    ' ' or ' ' or ' ' => " ",
+                    'μ' => "u",
                     _ => "?",
                 });
             }
         }
 
         return sb.Length > maxLength ? sb.ToString(0, maxLength) : sb.ToString();
+    }
+
+    /// <summary>A string value as a card has it: in ASCII, quotes doubled, cut to fit without splitting a pair, quoted.</summary>
+    private static string Quoted(string s) {
+        var text = AsciiText(s, int.MaxValue).Replace("'", "''");
+
+        if (text.Length > MaxStringValue) {
+            text = text[..MaxStringValue];
+
+            if ((text.Length - text.TrimEnd('\'').Length) % 2 == 1) {
+                text = text[..^1];
+            }
+        }
+
+        return "'" + text.PadRight(8) + "'";
     }
 
     private static string FloatText(double f) {
@@ -487,7 +569,7 @@ public static class Fits {
                 long l => l.ToString(CultureInfo.InvariantCulture).PadLeft(20),
                 double d => FloatText(d).PadLeft(20),
                 float f => FloatText(f).PadLeft(20),
-                string s => ("'" + AsciiText(s).Replace("'", "''").PadRight(8) + "'").PadRight(20),
+                string s => Quoted(s).PadRight(20),
                 _ => throw new ArgumentException($"card {card.Key}: unsupported value {card.Value.GetType().Name}"),
             };
             text = key8 + "= " + field;
