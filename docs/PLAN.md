@@ -1089,3 +1089,71 @@ mount's own model alone. Two explanations fit and the record will tell them apar
   - The plugin's own solves (step 2).
   - Joining the service's solves to the journal, which needs a reader that asks the service for `/images/{hash}`.
   - A setting to turn the journal off.
+
+## Rates: custom tracking for the follower (2026-12-15)
+
+The second way to follow (`follow: rates`), on a mount whose driver takes a right ascension and a declination rate.
+Built and tested against simulated mounts; not yet run on a real one.
+
+- **Through N.I.N.A.** (`NinaMount.SetRatesAsync`): `ITelescopeMediator.SetCustomTrackingRate(SiderealShiftTrackingRate.Create(raDegPerHour, decDegPerHour))`,
+  which N.I.N.A.'s panel never offers. Read in N.I.N.A.'s source (`AscomTelescope.SetCustomTrackingRate`,
+  `TelescopeVM.SetCustomTrackingRate`):
+  - it takes degrees an hour of the coordinates (arcseconds a second; right ascension's is not narrowed by
+    cos dec) and gives the driver ASCOM's units: `RightAscensionRate` in seconds of right ascension a sidereal second
+    (÷ 15 × 1.0027379), `DeclinationRate` in arcseconds a second;
+  - rates other than none put the driver at `driveSidereal` and turn tracking on first;
+  - N.I.N.A.'s "disabled" rate, like its `SetTrackingMode(Sidereal)`, leaves the driver's rates as they were. Rates
+    are cleared only by setting none (0, 0);
+  - a driver without both rates makes it throw `NotSupportedException`.
+- **Cleared before anything else**: a slew (either frame), a drive, tracking on or off, park and stop each clear
+  rates set before. Drivers differ on whether a slew keeps them; none are kept, and the follower sets them again.
+- **The core**: `IMountDevice.SetRatesAsync(raDegPerSec, decDegPerSec)`, rates of right ascension of date and of
+  declination against the stars; `MountDrive.Rates`, never among `Drives`.
+- **The follower** (`Follower.Choose`, `HoldAsync`, `Judge`, `ReleaseAsync`):
+  - Rates are chosen when the best of the mount's own drives would smear the target by more than `RatesWorthArcsec`
+    (1″) over the frame.
+  - They are the target's mean motion from the shutter opening to its closing, set again before every frame (rates
+    go stale as the target moves).
+  - A re-point aims ahead by the rates, as it does by a drive's rate.
+  - The frame's `SMEAR` under rates is the widest the target wanders against the mount over the frame (nine
+    samples): only how its motion bends. `RATERA`/`RATEDEC` record the rates.
+  - **Checked**: the follower dead-reckons where the rates would have taken the mount, across every time they were
+    set again (frames are often shorter than it takes to judge one), and compares its reading with that 3 s or more
+    on, or 1 s or more on when it is off and about to be pointed again (a re-point starts afresh, so it is judged
+    first). It may be off by 30″, plus 2 s at the rates (a reading may be a polling interval old), plus 30% of the
+    way they took it. More, and
+    the rates are given up, with what it did said as a task warning: `asked RA +14.98″/s, Dec +1.48″/s, it moved
+    RA -14.98″/s, Dec -1.48″/s over 33 s` is a sign taken the wrong way.
+  - Rates the driver refused, or the mount did not keep to, set a limit (`SlewCosts.RatesLimitDegPerSec`, across the
+    sky, per mount driver like the slew costs). Rates within 80% of it are not set again; the follower points again
+    instead, in the best of the mount's own drives.
+  - `ObservatoryAgent.EndFollowingAsync` (was `EndFollowing`) releases rates when a followed task ends, also from
+    the sequencer's "Run next observation": the mount tracks the stars from where it stands rather than wandering off
+    along the satellite's last motion.
+- **To the service**: `follow` gains `rates` while the driver takes them (`FollowWays`); `target:tle` is said for a
+  mount that can stop or take rates. `follow_max_rate_deg_s` is not said with rates: unknown, as the contract has it.
+- **Tests**:
+  - `FollowerTests`:
+    - an inclined geostationary satellite held to under 0.5″ of smear (stopped: over 20″ in 30 s);
+    - rates only when the mount's own drives would smear;
+    - a mount that cannot stop holding one by rates;
+    - a driver that refuses (asked once, remembered for the next satellite);
+    - a driver that takes the sign the wrong way (caught after one frame, said, followed by pointing again);
+    - release.
+  - `SatelliteServiceTests.AMountThatCannotStopHoldsASatelliteWithRatesAndIsLeftTrackingTheStars`: end to end
+    against the server, with the frames' cards, the event and the rates cleared after. The abilities test now
+    goes repoint → repoint and rates → rates alone → nothing.
+  - `PluginTests.RatesGoToNinaAsItsCustomTrackingAndAreClearedBeforeAnythingElse` (Windows).
+- **On the mount, next time out** (this is what cannot be done here):
+  1. Connect, and read the `[ObsServices] mount …` line in N.I.N.A.'s log: both rates must say `True`.
+  2. An inclined geostationary satellite (a few degrees: old communications satellites drift off station) on each
+     side of the pier: frames say `MNTDRIVE = rates`, the satellite is a point and the stars trail. Watch for the
+     "did not keep to the rates" warning, which gives the signs.
+  3. A GPS satellite (about 30″/s): the same, faster.
+  4. Whether APCC applies the driver's rates or its own (it shows custom rates of its own).
+- **Not yet**:
+  - how fast the mount keeps to rates, measured and reported as `follow_max_rate_deg_s`;
+  - changing rates during a long exposure, for a target whose motion bends within one;
+  - low orbits (0.5–1°/s), faster than offset rates are likely to go: by the axes (`ITelescopeMediator.MoveAxis`), a
+    later phase;
+  - the journal does not record rate changes as entries of their own; frames carry them in their cards.

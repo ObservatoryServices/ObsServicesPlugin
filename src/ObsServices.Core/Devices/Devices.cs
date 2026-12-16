@@ -26,6 +26,12 @@ public enum MountDrive {
     Solar,
     King,
     Stopped,
+    /// <summary>
+    /// Tracking the stars and moving against them at rates set for the target (<see cref="IMountDevice.SetRatesAsync"/>),
+    /// for a mount that <see cref="IMountDevice.CanSetRates"/>. Never among <see cref="IMountDevice.Drives"/>: the rates
+    /// are the follower's to choose, frame by frame.
+    /// </summary>
+    Rates,
 }
 
 public static class MountDrives {
@@ -42,14 +48,20 @@ public static class MountDrives {
         MountDrive.Lunar => SiderealDegPerSec - 14.685 / 3600.0,
         MountDrive.Solar => SiderealDegPerSec - 15.0 / 3600.0,
         MountDrive.King => SiderealDegPerSec - 15.0369 / 3600.0,
+        MountDrive.Rates => throw new ArgumentException("rates are whatever they were set to", nameof(drive)),
         _ => throw new ArgumentOutOfRangeException(nameof(drive)),
     };
 
     public static string Describe(MountDrive drive) => drive switch {
         MountDrive.Stopped => "tracking stopped",
         MountDrive.Sidereal => "sidereal tracking",
+        MountDrive.Rates => "rates set for the target",
         _ => drive.ToString().ToLowerInvariant() + " tracking",
     };
+
+    /// <summary>Rates as people read them: <c>RA +15.04″/s, Dec -0.12″/s</c> (of the coordinates, not across the sky).</summary>
+    public static string DescribeRates(double raDegPerSec, double decDegPerSec) =>
+        string.Create(System.Globalization.CultureInfo.InvariantCulture, $"RA {raDegPerSec * 3600:+0.###;-0.###;0}″/s, Dec {decDegPerSec * 3600:+0.###;-0.###;0}″/s");
 
     /// <summary>The protocol's word for a drive (a value of <see cref="Channels.MountDrives"/>).</summary>
     public static string Word(MountDrive drive) => drive.ToString().ToLowerInvariant();
@@ -128,15 +140,25 @@ public interface IMountDevice : IEndpointDevice {
     IReadOnlyList<MountDrive> Drives => new[] { MountDrive.Sidereal, MountDrive.Stopped };
 
     /// <summary>
-    /// The driver takes a right ascension and a declination rate, so the mount could track at any rate asked (said to
-    /// the service as the drive <c>rates</c>). Nothing here sets one yet.
+    /// The driver takes a right ascension and a declination rate, so the mount can track at any rate asked
+    /// (<see cref="SetRatesAsync"/>; said to the service as the drive <c>rates</c>).
     /// </summary>
     bool CanSetRates => false;
 
-    /// <summary>Put the mount in a drive (it stays where it points).</summary>
+    /// <summary>
+    /// Track the stars and move against them at these rates besides, from where the mount stands: right ascension of
+    /// date and declination, degrees per second, as rates of the coordinates (right ascension's is not narrowed by the
+    /// cosine of the declination). Kept until set again. 0 and 0 is the stars' own rate, and how rates are cleared;
+    /// <see cref="SetDriveAsync"/> clears them too. Throws when the mount does not take them, or not these.
+    /// </summary>
+    Task SetRatesAsync(double raDegPerSec, double decDegPerSec, CancellationToken cancellationToken) =>
+        Task.FromException(new NotSupportedException("this mount does not take rates"));
+
+    /// <summary>Put the mount in one of its own drives (it stays where it points); rates set before are cleared.</summary>
     Task SetDriveAsync(MountDrive drive, CancellationToken cancellationToken) => drive switch {
         MountDrive.Sidereal => SetTrackingAsync(true, cancellationToken),
         MountDrive.Stopped => SetTrackingAsync(false, cancellationToken),
+        MountDrive.Rates => throw new ArgumentException("rates are set with SetRatesAsync", nameof(drive)),
         _ => throw new NotSupportedException($"this mount has no {drive.ToString().ToLowerInvariant()} rate"),
     };
 

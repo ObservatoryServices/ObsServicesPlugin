@@ -142,7 +142,7 @@ public sealed class PointingJournal {
         "SITELAT", "SITELONG", "SITEELEV",
         "CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2", "CRPIX1", "CRPIX2", "CD1_1", "CD1_2", "CD2_1", "CD2_2", "CDELT1", "CDELT2", "CROTA2",
         // a followed target's (FollowedFrame.Cards)
-        "NORADID", "TLEEPOCH", "TGTTIME", "TGTALT", "TGTAZ", "TGTRANGE", "TGTLIT", "MNTDRIVE", "DRIFT", "SMEAR", "AIMOFF",
+        "NORADID", "TLEEPOCH", "TGTTIME", "TGTALT", "TGTAZ", "TGTRANGE", "TGTLIT", "MNTDRIVE", "RATERA", "RATEDEC", "DRIFT", "SMEAR", "AIMOFF",
     };
 
     public static readonly JsonSerializerOptions Json = new() {

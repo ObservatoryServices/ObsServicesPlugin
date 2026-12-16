@@ -18,6 +18,8 @@ public sealed class NinaMount : IMountDevice {
     private readonly IProfileService? profiles;
     // a rate other than sidereal was set here: the driver keeps it through stopping, starting and slewing
     private bool offSidereal;
+    // rates were set here: the driver keeps them until they are set again (N.I.N.A.'s sidereal leaves them as they are)
+    private bool ratesSet;
     // the driver whose own word on what it can do was last logged; null while none is connected
     private string? described;
     // slews of ours under way: N.I.N.A. says each of them settled too, and they are not the host's
@@ -163,7 +165,51 @@ public sealed class NinaMount : IMountDevice {
             + $"actions {(info.SupportedActions is { Count: > 0 } actions ? string.Join(", ", actions) : "none")}");
     }
 
+    /// <summary>
+    /// Rates against the stars, through N.I.N.A.'s custom tracking (its <c>SetCustomTrackingRate</c>, which its own panel
+    /// never offers): N.I.N.A. takes degrees an hour (arcseconds a second) of right ascension and of declination, and gives
+    /// the driver ASCOM's units, seconds of right ascension a sidereal second and arcseconds of declination a second. Rates
+    /// other than none put the driver at the sidereal rate and turn tracking on first. None (0, 0) is the one way to clear
+    /// them: N.I.N.A. turning back to sidereal leaves the driver's rates as they were.
+    /// </summary>
+    public async Task SetRatesAsync(double raDegPerSec, double decDegPerSec, CancellationToken cancellationToken) {
+        var none = raDegPerSec == 0 && decDegPerSec == 0;
+
+        if (!telescope.SetCustomTrackingRate(SiderealShiftTrackingRate.Create(raDegPerSec * 3600.0, decDegPerSec * 3600.0))) {
+            throw new InvalidOperationException("N.I.N.A. could not set the mount's rates (is it connected?)");
+        }
+
+        ratesSet = !none;
+
+        if (!none) {
+            offSidereal = false;
+            await UntilReportedAsync(true, cancellationToken);
+        }
+    }
+
+    /// <summary>Rates set here, cleared; a driver that will not is said in the log, and asked again next time.</summary>
+    private void ClearRates() {
+        if (!ratesSet) {
+            return;
+        }
+
+        try {
+            if (telescope.SetCustomTrackingRate(SiderealShiftTrackingRate.Create(0, 0))) {
+                ratesSet = false;
+            }
+        } catch (Exception e) {
+            Logger.Warning($"[ObsServices] the mount's rates could not be cleared: {e.Message}");
+        }
+    }
+
     public async Task SetDriveAsync(MountDrive to, CancellationToken cancellationToken) {
+        if (to == MountDrive.Rates) {
+            throw new ArgumentException("rates are set with SetRatesAsync", nameof(to));
+        }
+
+        // left set, they would come back with tracking, or ride on another rate
+        ClearRates();
+
         // N.I.N.A. answers SetTrackingEnabled with the mount's tracking afterwards (false once it has stopped), and
         // SetTrackingMode with whether the mode took
         var ok = to switch {
@@ -221,6 +267,8 @@ public sealed class NinaMount : IMountDevice {
         SlewToAsync(new Coordinates(Angle.ByDegree(raDeg), Angle.ByDegree(decDeg), Epoch.JNOW), cancellationToken);
 
     private async Task SlewToAsync(Coordinates coordinates, CancellationToken cancellationToken) {
+        // drivers differ on whether a slew keeps rates: none are kept, and whoever wants them sets them again after
+        ClearRates();
         bool ok;
         Interlocked.Increment(ref ours);
 
@@ -237,11 +285,14 @@ public sealed class NinaMount : IMountDevice {
     }
 
     public Task SetTrackingAsync(bool enabled, CancellationToken cancellationToken) {
+        ClearRates();
         telescope.SetTrackingEnabled(enabled);
         return Task.CompletedTask;
     }
 
     public async Task ParkAsync(CancellationToken cancellationToken) {
+        ClearRates();
+
         if (!await telescope.ParkTelescope(NoProgress, cancellationToken)) {
             throw new InvalidOperationException("N.I.N.A. could not park the mount");
         }
@@ -255,6 +306,7 @@ public sealed class NinaMount : IMountDevice {
 
     public Task StopAsync(CancellationToken cancellationToken) {
         telescope.StopSlew();
+        ClearRates();
         return Task.CompletedTask;
     }
 }
