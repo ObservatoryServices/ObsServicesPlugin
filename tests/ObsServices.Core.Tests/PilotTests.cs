@@ -93,7 +93,7 @@ public class PilotTests {
     }
 
     [Test]
-    public async Task ASlewThatFailsIsKeptAndStillFails() {
+    public void ASlewThatFailsIsKeptAndStillFails() {
         var journal = new PointingJournal(dir, TimeZoneInfo.Utc);
         var pilot = new OtaPilot(journal);
 
