@@ -47,7 +47,43 @@ public class FollowerTests {
 
         public IReadOnlyList<MountDrive> Drives => Offers;
 
-        public (double Ra, double Dec) Pointing => (Astro.Wrap360(raAt + MountDrives.RaRateDegPerSec(Drive) * (Now - since)), decAt);
+        /// <summary>Its driver takes rates.</summary>
+        public bool CanSetRates { get; set; }
+
+        /// <summary>The rates last set, degrees per second; zero when none.</summary>
+        public (double Ra, double Dec) Rates { get; private set; }
+
+        /// <summary>How the mount really moves under rates, against what it is set: 1 keeps to them, -1 goes the wrong way, 0 ignores them.</summary>
+        public double RatesKept { get; set; } = 1.0;
+
+        /// <summary>Rates faster than this across the sky (degrees per second) are refused, as a driver might.</summary>
+        public double RefusesRatesAbove { get; set; } = double.PositiveInfinity;
+
+        public List<(double Ra, double Dec)> RatesSet { get; } = new();
+
+        public int Refusals { get; private set; }
+
+        public (double Ra, double Dec) Pointing {
+            get {
+                var (raRate, decRate) = Drive == MountDrive.Rates ? (Rates.Ra * RatesKept, Rates.Dec * RatesKept) : (MountDrives.RaRateDegPerSec(Drive), 0.0);
+                return (Astro.Wrap360(raAt + raRate * (Now - since)), decAt + decRate * (Now - since));
+            }
+        }
+
+        public Task SetRatesAsync(double raDegPerSec, double decDegPerSec, CancellationToken cancellationToken) {
+            if (!CanSetRates || Follower.OnSky((raDegPerSec, decDegPerSec), decAt) > RefusesRatesAbove) {
+                Refusals++;
+                throw new InvalidOperationException("the driver refuses these rates");
+            }
+
+            (raAt, decAt) = Pointing;
+            since = Now;
+            Rates = (raDegPerSec, decDegPerSec);
+            RatesSet.Add(Rates);
+            Drive = raDegPerSec == 0 && decDegPerSec == 0 ? MountDrive.Sidereal : MountDrive.Rates;
+            Now += 0.2;
+            return Task.CompletedTask;
+        }
 
         public MountReading Read() {
             var (ra, dec) = Pointing;
@@ -62,6 +98,7 @@ public class FollowerTests {
             decAt = decDeg;
             since = Now;
             Drive = MountDrive.Sidereal;
+            Rates = default;
             Slews++;
             return Task.CompletedTask;
         }
@@ -79,6 +116,7 @@ public class FollowerTests {
             (raAt, decAt) = Pointing;
             since = Now;
             Drive = drive;
+            Rates = default;
             Now += 0.2;
             return Task.CompletedTask;
         }
@@ -253,6 +291,112 @@ public class FollowerTests {
                 Directory.Delete(dir, recursive: true);
             }
         }
+    }
+
+    [Test]
+    public async Task AnInclinedGeostationarySatelliteIsHeldStillWithRatesSetAgainEveryFrame() {
+        var now = Timestamp();
+        var path = Geo(now, inclinationDeg: 5);
+
+        // stopped, it drifts across a long frame
+        var stoppedMount = new SimMount(now);
+        var stopped = await TakeAsync(new Follower(stoppedMount, path, 60, () => stoppedMount.Now), stoppedMount, 3, 30);
+        Assert.That(stopped.Select(f => f.Drive), Is.All.EqualTo(MountDrive.Stopped));
+        Assert.That(stopped.Select(f => f.SmearArcsec), Is.All.GreaterThan(20), "about 1.3″/s over 30 s");
+
+        // set rates, it stands still
+        var mount = new SimMount(now) { CanSetRates = true };
+        var follower = new Follower(mount, path, 60, () => mount.Now);
+        var frames = await TakeAsync(follower, mount, 3, 30);
+        Assert.That(frames.Select(f => f.Drive), Is.All.EqualTo(MountDrive.Rates));
+        Assert.That(frames.Select(f => f.SmearArcsec), Is.All.LessThan(0.5), "only how its motion bends over the frame is left");
+        Assert.That(frames.Select(f => f.OffArcsec), Is.All.LessThan(60), "on it at mid-exposure, within the tolerance");
+        Assert.That(mount.RatesSet, Has.Count.GreaterThanOrEqualTo(3), "set again for every frame");
+
+        // against the stars, a geostationary satellite runs at about the sidereal rate in right ascension
+        var rates = frames[0].Rates!.Value;
+        var motion = follower.MeanMotion(frames[0].Middle.UnixSeconds - 15, 30);
+        Assert.That(rates.RaDegPerSec * 3600, Is.EqualTo(motion.RaDegPerSec * 3600).Within(0.01).And.EqualTo(15.04).Within(0.5));
+        Assert.That(follower.Costs.RatesFailure, Is.Null);
+
+        var cards = frames[0].Cards.ToDictionary(c => c.Key, c => c.Value);
+        Assert.That(cards["MNTDRIVE"], Is.EqualTo("rates"));
+        Assert.That((double)cards["RATERA"]!, Is.EqualTo(rates.RaDegPerSec * 3600).Within(1e-3));
+        Assert.That(cards.ContainsKey("RATEDEC"), Is.True);
+
+        // done: the mount tracks the stars from where it stands, rather than wandering off along the satellite
+        await follower.ReleaseAsync(CancellationToken.None);
+        Assert.That((follower.Drive, mount.Drive, mount.Rates), Is.EqualTo((MountDrive.Sidereal, MountDrive.Sidereal, (0.0, 0.0))));
+        Assert.That(mount.RatesSet[^1], Is.EqualTo((0.0, 0.0)));
+    }
+
+    [Test]
+    public async Task RatesAreSetOnlyWhenTheMountsOwnDrivesWouldSmear() {
+        var now = Timestamp();
+
+        // kept on station: stopped holds it to a hundredth of an arcsecond a second, and needs no setting again
+        var mount = new SimMount(now) { CanSetRates = true };
+        var frames = await TakeAsync(new Follower(mount, Geo(now), 60, () => mount.Now), mount, 2, 30);
+        Assert.That(frames.Select(f => f.Drive), Is.All.EqualTo(MountDrive.Stopped));
+        Assert.That(mount.RatesSet, Is.Empty);
+
+        // a mount that cannot stop holds it with rates instead
+        var tracksOnly = new SimMount(now) { CanSetRates = true, Offers = new() { MountDrive.Sidereal } };
+        var held = await TakeAsync(new Follower(tracksOnly, Geo(now), 60, () => tracksOnly.Now), tracksOnly, 2, 30);
+        Assert.That(held.Select(f => f.Drive), Is.All.EqualTo(MountDrive.Rates));
+        Assert.That(held.Select(f => f.SmearArcsec), Is.All.LessThan(0.5));
+    }
+
+    [Test]
+    public async Task RatesTheDriverRefusesAreNotSetAgainAndTheSatelliteIsFollowedByPointingAgain() {
+        var now = Timestamp();
+        var mount = new SimMount(now) { CanSetRates = true, RefusesRatesAbove = 0 };
+        var follower = new Follower(mount, Geo(now, inclinationDeg: 5), 60, () => mount.Now);
+
+        var frames = await TakeAsync(follower, mount, 3, 30);
+        Assert.That(frames.Select(f => f.Drive), Is.All.EqualTo(MountDrive.Stopped));
+        Assert.That(frames.Select(f => f.OffArcsec), Is.All.LessThan(60));
+        Assert.That(mount.Refusals, Is.EqualTo(1), "asked once");
+        Assert.That(follower.Costs.RatesFailure, Does.Match(@"refused rates of RA \+14\.9\d*″/s, Dec \+1\.\d+″/s"));
+        Assert.That(follower.Costs.RatesLimitDegPerSec, Is.GreaterThan(0));
+
+        // what the mount was found to do carries to the next satellite
+        var next = new Follower(mount, Geo(mount.Now, longitudeDeg: Lon - 10, inclinationDeg: 5), 60, () => mount.Now, follower.Costs);
+        await TakeAsync(next, mount, 1, 30);
+        Assert.That(mount.Refusals, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task AMountThatDoesNotKeepToItsRatesIsCaughtAndSaidWhatItDid() {
+        var now = Timestamp();
+        // a driver that takes the sign the wrong way
+        var mount = new SimMount(now) { CanSetRates = true, RatesKept = -1 };
+        var follower = new Follower(mount, Geo(now, inclinationDeg: 5), 60, () => mount.Now);
+
+        var frames = await TakeAsync(follower, mount, 3, 30);
+        Assert.That(frames[0].Drive, Is.EqualTo(MountDrive.Rates), "it takes them, and the first frame is lost");
+        Assert.That(frames[0].OffArcsec, Is.GreaterThan(60));
+        Assert.That(follower.Costs.RatesFailure, Does.Contain("did not keep to the rates").And.Match(@"asked RA \+14\.9\d*″/s, Dec \+1\.\d+″/s, it moved RA -14\.9\d*″/s, Dec -1\.\d+″/s"));
+        Assert.That(frames.Skip(1).Select(f => (f.Drive, f.OffArcsec < 60)), Is.All.EqualTo((MountDrive.Stopped, true)), "then pointed again and stopped");
+    }
+
+    [Test]
+    public async Task AMountIsJudgedAcrossFramesShorterThanItTakesToJudgeIt() {
+        var now = Timestamp();
+        // frames four seconds apart, rates set again before each: judged over several, from where it first stood
+        var mount = new SimMount(now) { CanSetRates = true, RatesKept = -1 };
+        var follower = new Follower(mount, Geo(now, inclinationDeg: 5), 60, () => mount.Now);
+
+        var frames = await TakeAsync(follower, mount, 6, 1);
+        Assert.That(follower.Costs.RatesFailure, Does.Contain("did not keep to the rates"));
+        Assert.That(frames[^1].Drive, Is.EqualTo(MountDrive.Stopped));
+
+        // one that keeps to them is never doubted
+        var good = new SimMount(now) { CanSetRates = true };
+        var trusted = new Follower(good, Geo(now, inclinationDeg: 5), 60, () => good.Now);
+        var held = await TakeAsync(trusted, good, 12, 1);
+        Assert.That(trusted.Costs.RatesFailure, Is.Null);
+        Assert.That(held.Select(f => f.Drive), Is.All.EqualTo(MountDrive.Rates));
     }
 
     [Test]

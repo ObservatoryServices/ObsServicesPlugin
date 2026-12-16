@@ -34,6 +34,9 @@ public sealed class FakeMount : IMountDevice {
     private double ha;
     private double dec;
     private (double Ra, double Dec)? target;
+    // rates against the stars (degrees per second of right ascension and declination), from when they were set
+    private (double Ra, double Dec) rates;
+    private double ratesSince;
 
     public FakeMount(FakeClock clock, double latDeg, double lonDeg) {
         this.clock = clock;
@@ -61,8 +64,9 @@ public sealed class FakeMount : IMountDevice {
             var lst = Lst;
 
             if (state == MountState.Tracking && target is { } t) {
-                ha = Astro.HourAngleDeg(lst, t.Ra);
-                dec = t.Dec;
+                var moved = Protocol.Timestamp.Now() - ratesSince;
+                ha = Astro.HourAngleDeg(lst, t.Ra + rates.Ra * moved);
+                dec = t.Dec + rates.Dec * moved;
             }
 
             var ra = Astro.RaDeg(lst, ha);
@@ -79,6 +83,50 @@ public sealed class FakeMount : IMountDevice {
 
     /// <summary>Its driver takes right ascension and declination rates.</summary>
     public bool CanSetRates { get; set; }
+
+    /// <summary>The rates it was last set, degrees per second; zero when none (or cleared).</summary>
+    public (double Ra, double Dec) Rates {
+        get {
+            lock (gate) return rates;
+        }
+    }
+
+    public Task SetRatesAsync(double raDegPerSec, double decDegPerSec, CancellationToken cancellationToken) {
+        if (!CanSetRates) {
+            return Task.FromException(new NotSupportedException("this fake takes no rates"));
+        }
+
+        Read();
+
+        lock (gate) {
+            Calls.Add($"rates {raDegPerSec * 3600:0.###} {decDegPerSec * 3600:0.###}");
+
+            if (state == MountState.Parked) {
+                throw new InvalidOperationException("mount is parked");
+            }
+
+            // from where it stands now, tracking (as N.I.N.A. turns it on for rates)
+            target = (Astro.RaDeg(Lst, ha), dec);
+            rates = (raDegPerSec, decDegPerSec);
+            ratesSince = Protocol.Timestamp.Now();
+
+            if (raDegPerSec != 0 || decDegPerSec != 0) {
+                state = MountState.Tracking;
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Rates end where the mount stands; under the lock.</summary>
+    private void ClearRatesLocked() {
+        if (rates != default && state == MountState.Tracking && target is { } t) {
+            var moved = Protocol.Timestamp.Now() - ratesSince;
+            target = (t.Ra + rates.Ra * moved, t.Dec + rates.Dec * moved);
+        }
+
+        rates = default;
+    }
 
     // The fake has one frame: it reports the same place as of date and J2000, so a slew of date goes where a J2000 one would.
     public Task SlewOfDateAsync(double raDeg, double decDeg, CancellationToken ct) => SlewToAsync($"slew of date {raDeg:0.##} {decDeg:0.##}", raDeg, decDeg, ct);
@@ -99,6 +147,8 @@ public sealed class FakeMount : IMountDevice {
             distance = Math.Max(Math.Abs(targetHa - ha), Math.Abs(decJ2000Deg - dec));
             state = MountState.Slewing;
             target = (raJ2000Deg, decJ2000Deg);
+            // as N.I.N.A.'s mount here: a slew leaves no rates
+            rates = default;
         }
 
         try {
@@ -118,6 +168,7 @@ public sealed class FakeMount : IMountDevice {
     public Task SetTrackingAsync(bool enabled, CancellationToken ct) {
         lock (gate) {
             Calls.Add($"tracking {enabled}");
+            ClearRatesLocked();
 
             if (state != MountState.Parked) {
                 if (enabled && state != MountState.Tracking) {

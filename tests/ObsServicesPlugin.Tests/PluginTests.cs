@@ -259,6 +259,52 @@ namespace ObsServicesPlugin.Tests {
         }
 
         [Test]
+        public async Task RatesGoToNinaAsItsCustomTrackingAndAreClearedBeforeAnythingElse() {
+            var mediator = new Mock<ITelescopeMediator>();
+            var info = new TelescopeInfo { Connected = true, TrackingEnabled = true, CanSetTrackingEnabled = true, CanSetRightAscensionRate = true, CanSetDeclinationRate = true };
+            mediator.Setup(m => m.GetInfo()).Returns(() => info);
+            var sent = new List<SiderealShiftTrackingRate>();
+            // as N.I.N.A. does: rates other than none turn tracking on
+            mediator.Setup(m => m.SetCustomTrackingRate(It.IsAny<SiderealShiftTrackingRate>()))
+                .Callback<SiderealShiftTrackingRate>(r => {
+                    sent.Add(r);
+                    info.TrackingEnabled |= r.RAArcsecsPerSec != 0 || r.DecArcsecsPerSec != 0;
+                })
+                .Returns(true);
+            mediator.Setup(m => m.SetTrackingEnabled(It.IsAny<bool>())).Returns<bool>(on => info.TrackingEnabled = on);
+            mediator.Setup(m => m.SetTrackingMode(It.IsAny<NINA.Equipment.Interfaces.TrackingMode>())).Callback(() => info.TrackingEnabled = true).Returns(true);
+            mediator.Setup(m => m.SlewToCoordinatesAsync(It.IsAny<Coordinates>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            var mount = new NinaMount(mediator.Object);
+            Assert.That(mount.CanSetRates, Is.True);
+
+            // 15.04″/s of right ascension and 1.5″/s of declination go to N.I.N.A. as degrees an hour (arcseconds a second)...
+            await mount.SetRatesAsync(15.04 / 3600, 1.5 / 3600, default);
+            Assert.That(sent, Has.Count.EqualTo(1));
+            Assert.That(sent[0].Enabled, Is.True);
+            Assert.That(sent[0].RAArcsecsPerSec, Is.EqualTo(15.04).Within(1e-9));
+            Assert.That(sent[0].DecArcsecsPerSec, Is.EqualTo(1.5).Within(1e-9));
+            // ...which it gives the driver in ASCOM's: seconds of right ascension a sidereal second
+            Assert.That(sent[0].RASecondsPerSiderealSecond, Is.EqualTo(15.04 / (15 * 1.00273791552838)).Within(1e-9));
+
+            // a slew clears them first, with rates of none (N.I.N.A.'s sidereal would leave them in the driver)
+            await mount.SlewAsync(100, 20, default);
+            Assert.That(sent, Has.Count.EqualTo(2));
+            Assert.That((sent[1].Enabled, sent[1].RAArcsecsPerSec, sent[1].DecArcsecsPerSec), Is.EqualTo((true, 0.0, 0.0)));
+
+            // so does a drive, once; nothing to clear after
+            await mount.SetRatesAsync(1.0 / 3600, 0, default);
+            await mount.SetDriveAsync(MountDrive.Stopped, default);
+            await mount.SetDriveAsync(MountDrive.Sidereal, default);
+            await mount.SlewOfDateAsync(10, 20, default);
+            Assert.That(sent.Select(r => r.RAArcsecsPerSec), Is.EqualTo(new[] { 15.04, 0.0, 1.0, 0.0 }).Within(1e-9));
+            Assert.ThrowsAsync<ArgumentException>(() => mount.SetDriveAsync(MountDrive.Rates, default));
+
+            // a driver without custom rates: N.I.N.A. throws, and so does the mount
+            mediator.Setup(m => m.SetCustomTrackingRate(It.IsAny<SiderealShiftTrackingRate>())).Throws(new NotSupportedException("Custom tracking rate not supported"));
+            Assert.ThrowsAsync<NotSupportedException>(() => mount.SetRatesAsync(1.0 / 3600, 0, default));
+        }
+
+        [Test]
         public async Task SlewsNinaMakesOnItsOwnAreSaidAndOursAreNot() {
             var mediator = new Mock<ITelescopeMediator>();
             static Coordinates J2000(double ra, double dec) => new(Angle.ByDegree(ra), Angle.ByDegree(dec), Epoch.J2000);

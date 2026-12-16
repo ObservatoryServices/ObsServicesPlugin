@@ -90,15 +90,26 @@ public class ObservatoryAgent : SiteAgent {
 
     /// <summary>
     /// The ways this agent keeps a moving target in the field with the mount as it is now (the values of
-    /// <see cref="Channels.MountFollow"/>): stop it and point again, where its tracking can be turned off and it knows
-    /// where it stands. Nothing while it is not connected: what is not known is not said.
+    /// <see cref="Channels.MountFollow"/>), where it knows where it stands: stop it and point again, where its tracking
+    /// can be turned off; set it rates, where its driver takes them. Nothing while it is not connected: what is not known
+    /// is not said.
     /// </summary>
     public IReadOnlyList<string> FollowWays() {
         if (devices.Mount is not { } mount || !mount.Read().Connected || mount.Location == null) {
             return Array.Empty<string>();
         }
 
-        return mount.Drives.Contains(MountDrive.Stopped) ? new[] { Channels.FollowRepoint } : Array.Empty<string>();
+        var ways = new List<string>();
+
+        if (mount.Drives.Contains(MountDrive.Stopped)) {
+            ways.Add(Channels.FollowRepoint);
+        }
+
+        if (mount.CanSetRates) {
+            ways.Add(Channels.FollowRates);
+        }
+
+        return ways;
     }
 
     /// <summary>The rates the mount can track at, as the protocol words them (the values of <see cref="Channels.MountDrives"/>), in its order.</summary>
@@ -888,7 +899,7 @@ public class ObservatoryAgent : SiteAgent {
                 await handle.ProgressAsync(done / total, $"{taken}/{frames.Count} exposures").ConfigureAwait(false);
             }
         } finally {
-            EndFollowing();
+            await EndFollowingAsync().ConfigureAwait(false);
             instrument.Release();
         }
     }
@@ -973,8 +984,8 @@ public class ObservatoryAgent : SiteAgent {
             return null;
         }
 
-        if (mount.Read().Connected && !mount.Drives.Contains(MountDrive.Stopped)) {
-            reason = "the mount's tracking cannot be turned off, so it cannot be stopped on a satellite and pointed again";
+        if (mount.Read().Connected && !mount.Drives.Contains(MountDrive.Stopped) && !mount.CanSetRates) {
+            reason = "the mount's tracking cannot be turned off and it takes no rates, so it cannot hold a satellite";
             return null;
         }
 
@@ -1071,9 +1082,15 @@ public class ObservatoryAgent : SiteAgent {
 
         var frame = await follower.ReadyAsync(seconds, cancellationToken).ConfigureAwait(false);
 
+        if (follower.Costs.RatesFailure is { } failure && followed.SaidRatesFailure != failure) {
+            followed.SaidRatesFailure = failure;
+            await handle.EventAsync($"{path.Describe}: {failure}; rates as fast are not set again, and it is followed by pointing again", Level.Warn).ConfigureAwait(false);
+        }
+
         if (followed.Said != frame.Drive) {
             followed.Said = frame.Drive;
-            await handle.EventAsync($"{handle.Task.Name}: following {path.Describe} with {MountDrives.Describe(frame.Drive)}; it drifts {frame.DriftArcsecPerSec:0.##}″/s against the mount, {frame.SmearArcsec:0.#}″ over a {seconds:0.#} s frame").ConfigureAwait(false);
+            var with = frame.Rates is { } rates ? $"{MountDrives.Describe(frame.Drive)} ({MountDrives.DescribeRates(rates.RaDegPerSec, rates.DecDegPerSec)} against the stars, set again every frame)" : MountDrives.Describe(frame.Drive);
+            await handle.EventAsync($"{handle.Task.Name}: following {path.Describe} with {with}; it drifts {frame.DriftArcsecPerSec:0.##}″/s against the mount, {frame.SmearArcsec:0.#}″ over a {seconds:0.#} s frame").ConfigureAwait(false);
         }
 
         if (!followed.Warned && !(frame.OffArcsec <= follower.ToleranceArcsec)) {
@@ -1085,10 +1102,24 @@ public class ObservatoryAgent : SiteAgent {
         return frame;
     }
 
-    /// <summary>A followed task is over: the reticle stops following. The mount is left in its drive, where it was.</summary>
-    public void EndFollowing() {
+    /// <summary>
+    /// A followed task is over: the reticle stops following. The mount is left where it was, in its drive; one set
+    /// rates is left tracking the stars instead, or it would wander off along the target's last motion.
+    /// </summary>
+    public async Task EndFollowingAsync() {
+        Follower? last;
+
         lock (gate) {
             followedPath = null;
+            last = follower;
+        }
+
+        if (last is { Drive: MountDrive.Rates }) {
+            try {
+                await last.ReleaseAsync(CancellationToken.None).ConfigureAwait(false);
+            } catch (Exception e) {
+                Log(Level.Warn, $"the mount's rates could not be cleared after following {last.Path.Describe}: {e.Message}");
+            }
         }
     }
 
@@ -1794,6 +1825,9 @@ public sealed class FollowedTask {
 
     /// <summary>Warned already that the mount could not be brought within tolerance.</summary>
     internal bool Warned { get; set; }
+
+    /// <summary>The trouble with rates last said in an event.</summary>
+    internal string? SaidRatesFailure { get; set; }
 }
 
 /// <summary>A claimed task, laid out for a host that runs it with its own instructions. See <see cref="ObservatoryAgent.PlanTask"/>.</summary>

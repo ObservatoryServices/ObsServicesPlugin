@@ -233,6 +233,76 @@ public class SatelliteServiceTests {
     }
 
     [Test]
+    public async Task AMountThatCannotStopHoldsASatelliteWithRatesAndIsLeftTrackingTheStars() {
+        var siteId = "sat-" + Guid.NewGuid().ToString("N")[..8];
+        var spoolDir = Path.Combine(Path.GetTempPath(), "obsservices-spool-" + Guid.NewGuid().ToString("N"));
+        await ServerFixture.PostAsync("/api/sites", new {
+            id = siteId,
+            name = "Satellite site",
+            from_assembly = "observatory",
+            location = new { lat_deg = SatellitePathTests.Lat, lon_deg = SatellitePathTests.Lon, elevation_m = SatellitePathTests.Elevation },
+        });
+
+        try {
+            var token = (await ServerFixture.PostAsync($"/api/sites/{siteId}/agent-tokens", new { label = "satellites" }))["token"]!.GetValue<string>();
+            var agent = TestAgent.Create(ServerFixture.BaseUrl!, siteId, token, SatellitePathTests.Lat, SatellitePathTests.Lon, spoolDir: spoolDir);
+            // tracking that cannot be turned off, a driver that takes rates
+            agent.Mount.Drives = new[] { MountDrive.Sidereal };
+            agent.Mount.CanSetRates = true;
+            Assert.That(agent.FollowWays(), Is.EqualTo(new[] { Channels.FollowRates }));
+            Assert.That(agent.CapabilitiesNow(), Does.Contain("target:tle"));
+            using var runCts = new CancellationTokenSource();
+            var runner = agent.RunAsync(runCts.Token);
+
+            try {
+                await agent.Connected.WaitAsync(TimeSpan.FromSeconds(10));
+                await agent.BindAsync();
+                var now = Timestamp.Now();
+                var lines = Satellites.Geostationary(90041, now - 3600, SatellitePathTests.Lon + 5);
+                var record = await ServerFixture.PostAsync($"/api/sites/{siteId}/tasks", new {
+                    name = "geostationary by rates",
+                    instrument = agent.Binding.InstrumentId,
+                    target = new { name = "geostationary by rates", ra_deg = 0.0, dec_deg = 0.0, body = new { kind = "tle", norad_id = 90041, line1 = lines.Line1, line2 = lines.Line2 } },
+                    sequence = new[] { new { filter = "L", seconds = 10, count = 3 } },
+                    constraints = new { earliest = now, latest = now + 600, min_altitude_deg = 10.0 },
+                });
+                var taskId = record["task"]!["id"]!.GetValue<string>();
+                var done = await WaitForTask(siteId, taskId, TimeSpan.FromSeconds(30));
+                Assert.That(done["status"]!.GetValue<string>(), Is.EqualTo("completed"), done.ToJsonString());
+
+                // each frame: held by rates, about the sidereal rate in right ascension against the stars
+                Assert.That(agent.Camera.Exposures, Has.Count.EqualTo(3));
+
+                foreach (var exposure in agent.Camera.Exposures) {
+                    var cards = exposure.Cards!.ToDictionary(c => c.Key, c => c.Value);
+                    Assert.That(cards["MNTDRIVE"], Is.EqualTo("rates"));
+                    Assert.That((double)cards["RATERA"]!, Is.EqualTo(15.04).Within(0.2));
+                    Assert.That((double)cards["SMEAR"]!, Is.LessThan(1));
+                }
+
+                Assert.That(agent.Mount.Calls.Count(c => c.StartsWith("rates 15.")), Is.GreaterThanOrEqualTo(3), string.Join(", ", agent.Mount.Calls));
+
+                // and after: the rates cleared, the mount tracking the stars where it stands
+                Assert.That(agent.Mount.Calls.Last(c => c.StartsWith("rates")), Is.EqualTo("rates 0 0"));
+                Assert.That(agent.Mount.Rates, Is.EqualTo((0.0, 0.0)));
+                Assert.That(agent.Mount.Read().State, Is.EqualTo(MountState.Tracking));
+
+                var events = (await ServerFixture.GetAsync($"/api/sites/{siteId}/state"))["events"]!.AsArray().Select(e => e!["message"]!.GetValue<string>()).ToList();
+                Assert.That(events, Has.Some.Contains("with rates set for the target (RA +15.0"), string.Join(" | ", events));
+            } finally {
+                runCts.Cancel();
+                await runner.WaitAsync(TimeSpan.FromSeconds(10)).ContinueWith(_ => { });
+            }
+        } finally {
+            await ServerFixture.DeleteAsync($"/api/sites/{siteId}");
+
+            if (Directory.Exists(spoolDir)) {
+                Directory.Delete(spoolDir, recursive: true);
+            }
+        }
+    }
+
+    [Test]
     public async Task ASatelliteThatNeverRisesFailsWithTheReason() {
         var siteId = "sat-" + Guid.NewGuid().ToString("N")[..8];
         await ServerFixture.PostAsync("/api/sites", new {
@@ -292,7 +362,6 @@ public class SatelliteServiceTests {
             agent.StateInterval = TimeSpan.FromMilliseconds(200);
             agent.Mount.Connected = false;
             agent.Mount.Drives = new[] { MountDrive.Sidereal, MountDrive.Lunar, MountDrive.Stopped };
-            agent.Mount.CanSetRates = true;
             var taken = new List<ObservationTask>();
             agent.TakeTask = handle => {
                 lock (taken) taken.Add(handle.Task);
@@ -327,7 +396,7 @@ public class SatelliteServiceTests {
                 // what it can do, declared on the mount's entity, which is the instrument's
                 JsonNode declared = null!;
                 await UntilAsync(async () => Values(declared = await EntityAsync(siteId, mount), Channels.MountFollow).Length > 0, "the mount's ways to follow declared");
-                Assert.That(Values(declared, Channels.MountDrives), Is.EqualTo(new[] { "sidereal", "lunar", "stopped", "rates" }));
+                Assert.That(Values(declared, Channels.MountDrives), Is.EqualTo(new[] { "sidereal", "lunar", "stopped" }));
                 Assert.That(Values(declared, Channels.MountFollow), Is.EqualTo(new[] { "repoint" }));
                 Assert.That(Values(declared, Channels.MountMode), Does.Contain(Channels.MountModeStopped));
 
@@ -345,15 +414,28 @@ public class SatelliteServiceTests {
                 Assert.That(events, Has.Some.Contains("`low orbit`").And.Contains("can only point again"));
                 Assert.That(events, Has.None.Contains("`geostationary` crosses"));
 
-                // a mount whose tracking cannot be turned off: not stopped among its modes, and no way to follow (the
-                // declaration says no follow; the service's entity view keeps what a session once said until its next hello)
+                // a driver that takes rates: they are a way to follow too
+                agent.Mount.CanSetRates = true;
+                await UntilAsync(async () => Values(declared = await EntityAsync(siteId, mount), Channels.MountFollow).Contains(Channels.FollowRates), "rates declared as a way to follow");
+                Assert.That(Values(declared, Channels.MountDrives), Is.EqualTo(new[] { "sidereal", "lunar", "stopped", "rates" }));
+                Assert.That(Values(declared, Channels.MountFollow), Is.EqualTo(new[] { "repoint", "rates" }));
+
+                // a mount whose tracking cannot be turned off: not stopped among its modes, and it follows by rates alone
                 agent.Mount.Drives = new[] { MountDrive.Sidereal };
                 await UntilAsync(async () => !Values(declared = await EntityAsync(siteId, mount), Channels.MountMode).Contains(Channels.MountModeStopped), "the mount's modes said again");
                 Assert.That(Values(declared, Channels.MountDrives), Is.EqualTo(new[] { "sidereal", "rates" }));
-                Assert.That(agent.CapabilitiesNow(), Does.Not.Contain("target:tle"));
+                Assert.That(Values(declared, Channels.MountFollow), Is.EqualTo(new[] { "rates" }));
+                Assert.That(agent.CapabilitiesNow(), Does.Contain("target:tle"));
                 var target = new Target { Name = "geostationary", Body = new Body { Kind = "tle", NoradId = 90031, Line1 = geo.Line1, Line2 = geo.Line2 } };
+                Assert.That(agent.SatellitePathOf(target, out _), Is.Not.Null);
+
+                // nor rates: no way to follow (the declaration says no follow; the service's entity view keeps what a
+                // session once said until its next hello)
+                agent.Mount.CanSetRates = false;
+                Assert.That(agent.FollowWays(), Is.Empty);
+                Assert.That(agent.CapabilitiesNow(), Does.Not.Contain("target:tle"));
                 Assert.That(agent.SatellitePathOf(target, out var why), Is.Null);
-                Assert.That(why, Does.Contain("cannot be turned off"));
+                Assert.That(why, Does.Contain("cannot be turned off and it takes no rates"));
             } finally {
                 runCts.Cancel();
                 await runner.WaitAsync(TimeSpan.FromSeconds(10)).ContinueWith(_ => { });

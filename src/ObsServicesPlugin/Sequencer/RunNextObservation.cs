@@ -581,7 +581,8 @@ public class RunNextObservation : SequentialContainer, IDeepSkyObjectContainer, 
             await RunSlotAsync(afterExposures, progress, ct, steps);
         } finally {
             if (following != null) {
-                agent.EndFollowing();
+                // (a mount set rates is left tracking the stars, not wandering off along the satellite's last motion)
+                await agent.EndFollowingAsync();
             }
 
             exposure!.Followed = null;
