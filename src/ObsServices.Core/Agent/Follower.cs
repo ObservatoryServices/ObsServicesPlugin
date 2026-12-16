@@ -1,6 +1,7 @@
 using System.Globalization;
 using ObsServices.Core.Devices;
 using ObsServices.Core.Imaging;
+using ObsServices.Core.Pilot;
 using ObsServices.Core.Sky;
 
 namespace ObsServices.Core.Agent;
@@ -71,13 +72,21 @@ public sealed class Follower {
     /// <param name="toleranceArcsec">How far apart the mount and the target may be at mid-exposure before a re-point.</param>
     /// <param name="clock">Unix seconds now; the wall clock unless a test says otherwise.</param>
     /// <param name="costs">What re-pointing this mount is known to cost, from followers before; a fresh guess otherwise.</param>
-    public Follower(IMountDevice mount, ISkyPath path, double toleranceArcsec, Func<double>? clock = null, SlewCosts? costs = null) {
+    /// <param name="pilot">What slews the mount and keeps the record of it; one of its own, keeping none, otherwise.</param>
+    public Follower(IMountDevice mount, ISkyPath path, double toleranceArcsec, Func<double>? clock = null, SlewCosts? costs = null, OtaPilot? pilot = null) {
         this.mount = mount;
         Path = path;
         ToleranceArcsec = toleranceArcsec > 0 ? toleranceArcsec : 60.0;
         this.clock = clock ?? Protocol.Timestamp.Now;
         Costs = costs ?? new SlewCosts();
+        Pilot = pilot ?? new OtaPilot(clock: this.clock);
     }
+
+    /// <summary>What its slews go through.</summary>
+    public OtaPilot Pilot { get; }
+
+    /// <summary>The task it follows for, said with each slew in the pointing journal.</summary>
+    public string? TaskId { get; set; }
 
     /// <summary>The mount it drives.</summary>
     public IMountDevice Mount => mount;
@@ -209,7 +218,7 @@ public sealed class Follower {
         var then = Path.At(tMid);
         // the mount tracks the stars until the drive is set, then its pointing runs at the drive's rate
         var aimRa = Astro.Wrap360(then.RaDateDeg - MountDrives.RaRateDegPerSec(drive) * (tMid - driveAt));
-        await mount.SlewOfDateAsync(aimRa, then.DecDateDeg, cancellationToken).ConfigureAwait(false);
+        await Pilot.SlewAsync(mount, Aim.OfDate(aimRa, then.DecDateDeg, SlewBy.Follow) with { TaskId = TaskId, Target = Path.Describe, ThenDrive = drive }, cancellationToken).ConfigureAwait(false);
         // the drive takes as it is asked for; a host may take a while longer to say so (N.I.N.A.: a polling interval)
         var took = clock() - start;
         await mount.SetDriveAsync(drive, cancellationToken).ConfigureAwait(false);

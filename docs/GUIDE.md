@@ -160,6 +160,10 @@ Outside a task the container never runs, so it is safe anywhere.
   looked wrong, ask for more from the site's log page: a source and a level for up to an hour. The
   plugin answers from then on without changing your N.I.N.A. log settings. After a crash the last
   quarter hour is sent in full detail at the next start.
+- **Where the mount went** is kept on this machine in the pointing journal,
+  `%LOCALAPPDATA%\NINA\ObsServices\pointing\`, a file a night: every slew (the agent's and N.I.N.A.'s own) and
+  every frame, with what the mount said. It is what the plugin will learn this mount's pointing from; nothing
+  reads it yet.
 
 ## 7. Stopping and cancelling
 

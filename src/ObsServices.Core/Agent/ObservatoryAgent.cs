@@ -1,5 +1,6 @@
 using ObsServices.Core.Devices;
 using ObsServices.Core.Imaging;
+using ObsServices.Core.Pilot;
 using ObsServices.Core.Protocol;
 using ObsServices.Core.Sky;
 
@@ -125,6 +126,13 @@ public class ObservatoryAgent : SiteAgent {
             return slewCosts.Costs;
         }
     }
+
+    /// <summary>
+    /// What every slew the agent makes goes through, and every frame it announces is told to: OTA_pilot, keeping the
+    /// pointing journal. Hosts give the one they keep for the machine (it outlives the agent); one of its own, keeping
+    /// no journal, otherwise.
+    /// </summary>
+    public OtaPilot Pilot { get; set; } = new();
 
     public const string TelemetryOnlyReason = "agent is in telemetry-only mode";
 
@@ -730,11 +738,17 @@ public class ObservatoryAgent : SiteAgent {
     /// the bound wheel's filter) where <paramref name="info"/> leaves it open, then announce it through the
     /// spool. Hosts call this from their image-saved hook; frames taken outside any task are announced too.
     /// </summary>
-    public Task<string> AnnounceFrameAsync(byte[] fits, FrameInfo info) => AnnounceImageAsync(fits, Complete(info));
+    public Task<string> AnnounceFrameAsync(byte[] fits, FrameInfo info) => AnnounceFrameAsync(FrameDescriber.Describe(fits, Complete(info)), fits);
 
     /// <summary>The same for an unsigned 16-bit frame still in memory, <paramref name="fits"/> being its encoding.</summary>
     public Task<string> AnnounceFrameAsync(ReadOnlyMemory<ushort> pixels, int width, int height, byte[] fits, FrameInfo info) =>
-        AnnounceImageAsync(pixels, width, height, fits, Complete(info));
+        AnnounceFrameAsync(FrameDescriber.Describe(pixels, width, height, fits, Complete(info)), fits);
+
+    private Task<string> AnnounceFrameAsync(ImageCaptured described, byte[] fits) {
+        // in the pointing journal whether or not the spool takes it: where the mount was is known either way
+        Pilot.Frame(described);
+        return AnnounceImageAsync(described, fits);
+    }
 
     /// <summary>The frame info with the binding's entity ids filled in where the host left them open.</summary>
     public FrameInfo Complete(FrameInfo info) {
@@ -835,7 +849,7 @@ public class ObservatoryAgent : SiteAgent {
             } else {
                 CurrentTarget = (task.Target.RaDeg, task.Target.DecDeg);
                 await handle.ProgressAsync(0.0, $"slewing to {task.Target.Name}").ConfigureAwait(false);
-                await mount.SlewAsync(task.Target.RaDeg, task.Target.DecDeg, ct).ConfigureAwait(false);
+                await Pilot.SlewAsync(mount, Aim.J2000(task.Target.RaDeg, task.Target.DecDeg, SlewBy.Task) with { TaskId = task.Id, Target = task.Target.Name }, ct).ConfigureAwait(false);
 
                 if (options.EnsureTrackingAfterSlew && mount.Read().State != MountState.Tracking) {
                     await mount.SetTrackingAsync(true, ct).ConfigureAwait(false);
@@ -1006,14 +1020,17 @@ public class ObservatoryAgent : SiteAgent {
         Follower following;
 
         var costs = CostsOf(mount);
+        var pilot = Pilot;
 
         lock (gate) {
-            if (follower is { } before && before.Mount == mount && before.Costs == costs && before.Path is SatellitePath was && path is SatellitePath now && was.Tle.NoradId == now.Tle.NoradId) {
+            if (follower is { } before && before.Mount == mount && before.Costs == costs && before.Pilot == pilot && before.Path is SatellitePath was && path is SatellitePath now && was.Tle.NoradId == now.Tle.NoradId) {
                 before.Follow(path);
                 following = before;
             } else {
-                following = follower = new Follower(mount, path, options.SlewToleranceArcmin * 60, costs: costs);
+                following = follower = new Follower(mount, path, options.SlewToleranceArcmin * 60, costs: costs, pilot: pilot);
             }
+
+            following.TaskId = task.Id;
         }
 
         var start = Timestamp.Now();
@@ -1530,7 +1547,7 @@ public class ObservatoryAgent : SiteAgent {
                     }
 
                     CurrentTarget = (raDeg, decDeg);
-                    await mount.SlewAsync(raDeg, decDeg, cancellationToken).ConfigureAwait(false);
+                    await Pilot.SlewAsync(mount, Aim.J2000(raDeg, decDeg, SlewBy.GoTo), cancellationToken).ConfigureAwait(false);
 
                     if (options.EnsureTrackingAfterSlew && mount.Read().State != MountState.Tracking) {
                         await mount.SetTrackingAsync(true, cancellationToken).ConfigureAwait(false);

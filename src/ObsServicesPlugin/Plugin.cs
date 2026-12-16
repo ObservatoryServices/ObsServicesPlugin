@@ -15,6 +15,7 @@ using ObsServices.Core.Agent;
 using ObsServices.Core.Devices;
 using ObsServices.Core.Imaging;
 using ObsServices.Core.Logging;
+using ObsServices.Core.Pilot;
 using ObsServices.Core.Protocol;
 using ObsServices.Core.Telemetry;
 using ObsServices.Core.Update;
@@ -77,6 +78,12 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
         Current = this;
         Build = InstalledBuild.Of(typeof(Plugin).Assembly);
         Updater = new NinaUpdater(() => Settings, profiles, sequence, typeof(Plugin).Assembly, Name);
+        Pilot = new OtaPilot(OpenPointingJournal());
+
+        if (devices.Mount is NinaMount ninaMount) {
+            // N.I.N.A.'s own slews are kept too, whether or not the agent is connected
+            ninaMount.HostSlewed += slew => Pilot.HostSlewed(ninaMount, slew);
+        }
 
         if (imageSave != null) {
             frameSource = new NinaFrameSource(imageSave, () => agent, () => new FrameSharing(Settings.ShareFrames, Settings.ShareCalibrationFrames, Settings.ShareSnapshots), start => Slots.Resolve(start));
@@ -96,6 +103,9 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
 
     /// <summary>The device wrappers the agent drives; the sequencer block tells the camera about exposures N.I.N.A. takes for it.</summary>
     public IDeviceSet Devices => devices;
+
+    /// <summary>OTA_pilot for this machine: every agent's slews go through it, and it keeps the pointing journal.</summary>
+    public OtaPilot Pilot { get; }
 
     /// <summary>The running agent, or null while disconnected.</summary>
     public NinaSiteAgent? Agent {
@@ -450,6 +460,21 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
     private static long? CapBytes(double gb) => gb <= 0 ? null : (long)(gb * (1L << 30));
 
     /// <summary>
+    /// Where the pointing journal is kept, in N.I.N.A.'s local app data: one for the machine, since it is the record of
+    /// this mount and telescope, whichever service or site they are connected to.
+    /// </summary>
+    public static string PointingDirectory => Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "ObsServices", "pointing");
+
+    private PointingJournal OpenPointingJournal() {
+        var journal = new PointingJournal(PointingDirectory);
+        journal.Failed += message => {
+            Logger.Warning($"[ObsServices] {message}");
+            LastMessage = $"pointing journal: {message}";
+        };
+        return journal;
+    }
+
+    /// <summary>
     /// The agent's journal of commands and tasks (protocol v13), in N.I.N.A.'s local app data: one file per service and
     /// site, since the service's sessions and lanes are numbered for one agent connection and mean nothing elsewhere.
     /// </summary>
@@ -710,6 +735,7 @@ public sealed class Plugin : PluginBase, INotifyPropertyChanged {
                 Runner = Settings.TasksRunBySequence ? TaskRunner.External : TaskRunner.Agent,
                 // the service's list of addresses for the site, kept between runs (v14)
                 NodesFile = NodesPath(Settings.ServiceUrl, Settings.SiteId),
+                Pilot = Pilot,
             };
 
             try {

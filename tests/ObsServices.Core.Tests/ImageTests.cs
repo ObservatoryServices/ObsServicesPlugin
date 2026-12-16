@@ -29,8 +29,10 @@ public class ImageTests {
 
     [TearDown]
     public void TearDown() {
-        if (Directory.Exists(spoolDir)) {
-            Directory.Delete(spoolDir, recursive: true);
+        foreach (var d in new[] { spoolDir, spoolDir + "-pointing" }) {
+            if (Directory.Exists(d)) {
+                Directory.Delete(d, recursive: true);
+            }
         }
     }
 
@@ -222,6 +224,9 @@ public class ImageTests {
             agent.StateInterval = TimeSpan.FromMilliseconds(200);
             agent.Camera.Width = 96;
             agent.Camera.Height = 64;
+            // beside the spool, not in it
+            var pointing = new ObsServices.Core.Pilot.PointingJournal(spoolDir + "-pointing");
+            agent.Pilot = new ObsServices.Core.Pilot.OtaPilot(pointing);
             using var runCts = new CancellationTokenSource();
             var runner = agent.RunAsync(runCts.Token);
 
@@ -307,6 +312,16 @@ public class ImageTests {
                 var flats = (await ServerFixture.GetAsync($"/api/sites/{siteId}/images?kind=flat")).AsArray();
                 Assert.That(flats.Select(r => r!["hash"]!.GetValue<string>()), Is.EqualTo(new[] { looseHash }));
                 Assert.That(flats[0]!["task_id"], Is.Null, "no task was running");
+
+                // the pointing journal: the task's slew, and its two frames after it; the flat points nowhere
+                var kept = pointing.Read().ToList();
+                var slew = kept.OfType<ObsServices.Core.Pilot.SlewEntry>().Single();
+                Assert.That((slew.By, slew.TaskId, slew.Target, slew.Asked), Is.EqualTo((ObsServices.Core.Pilot.SlewBy.Task, taskId, "Vega", new ObsServices.Core.Pilot.SkyPoint(279.23, 38.78))));
+                Assert.That(slew.Error, Is.Null);
+                var keptFrames = kept.OfType<ObsServices.Core.Pilot.FrameEntry>().ToList();
+                Assert.That(keptFrames.Select(f => f.Hash), Is.EquivalentTo(agent.Camera.Frames.Select(f => f.Hash)));
+                Assert.That(keptFrames.All(f => f.SlewId == slew.Id && f.TaskId == taskId && f.SinceSlewS >= 0), Is.True);
+                Assert.That(keptFrames.Select(f => f.Header!["OBJECT"]!.GetValue<string>()), Is.All.EqualTo("Vega"));
             } finally {
                 agent.Stop();
                 runCts.Cancel();

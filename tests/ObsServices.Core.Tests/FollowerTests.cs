@@ -1,6 +1,7 @@
 using NUnit.Framework;
 using ObsServices.Core.Agent;
 using ObsServices.Core.Devices;
+using ObsServices.Core.Pilot;
 using ObsServices.Core.Sky;
 using ObsServices.Core.Tests.Fakes;
 
@@ -226,6 +227,32 @@ public class FollowerTests {
         var frame = await second.ReadyAsync(10, CancellationToken.None);
         Assert.That(frame.OffArcsec, Is.LessThan(30));
         Assert.That(mount.Slews - slews, Is.LessThanOrEqualTo(2), $"acquired without relearning ({costs})");
+    }
+
+    [Test]
+    public async Task AFollowersSlewsGoThroughThePilotAndAreKeptAsItsOwn() {
+        var now = Timestamp();
+        var mount = new SimMount(now);
+        var dir = Path.Combine(Path.GetTempPath(), "obs-pointing-" + Guid.NewGuid().ToString("N"));
+
+        try {
+            var journal = new PointingJournal(dir, TimeZoneInfo.Utc);
+            var pilot = new OtaPilot(journal, () => mount.Now);
+            var path = Geo(now);
+            var follower = new Follower(mount, path, 60, () => mount.Now, pilot: pilot) { TaskId = "sat-task" };
+            Assert.That(follower.Pilot, Is.SameAs(pilot));
+
+            await TakeAsync(follower, mount, 3, 10);
+
+            var slews = journal.Read().Cast<SlewEntry>().ToList();
+            Assert.That(slews, Has.Count.EqualTo(mount.Slews).And.Count.GreaterThan(0));
+            Assert.That(slews.Select(s => (s.By, s.AskedFrame, s.ThenDrive, s.TaskId, s.Target)).Distinct(), Is.EqualTo(new[] { (SlewBy.Follow, SkyFrame.OfDate, (MountDrive?)MountDrive.Stopped, "sat-task", path.Describe) }));
+            Assert.That(slews.All(s => s.After != null && s.StartedAt < s.At), Is.True);
+        } finally {
+            if (Directory.Exists(dir)) {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
     }
 
     [Test]
